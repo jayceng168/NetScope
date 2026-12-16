@@ -1,0 +1,92 @@
+{
+  "name": "netscope",
+  "productName": "NetScope",
+  "version": "1.0.0",
+  "description": "NetScope — 通用流量与功耗记录工具",
+  "main": "dist-electron/main.js",
+  "author": "NetScope",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "build": "npm run build:web && npm run build:electron",
+    "start": "npm run build && electron .",
+    "capture:build": "dotnet publish capture/NetScope.Capture -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o capture/publish",
+    "dist:dir": "npm run build && electron-builder --win --x64 --dir",
+    "dist": "npm run build && electron-builder --win --x64"
+  },
+  "dependencies": {
+    "lucide-react": "1.93.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "recharts": "3.11.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "typescript": "5.9.3",
+    "vite": "8.4.4"
+  },
+  "build": {
+    "appId": "com.netscope.app",
+    "productName": "NetScope",
+    "copyright": "Copyright © 2026 NetScope",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "capture/publish",
+        "to": "capture",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build",
+        "to": "build",
+        "filter": [
+          "icon.png",
+          "icon.ico",
+          "tray.png",
+          "tray@1x.png",
+          "tray@2x.png"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "NetScope-${version}-setup.${ext}",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "NetScope",
+      "uninstallDisplayName": "NetScope"
+    }
+  }
+}

@@ -1,0 +1,100 @@
+import type {
+  AppMeta,
+  CaptureSummary,
+  ClashStatus,
+  HardwareSummary,
+  LiveData,
+  Overview,
+  PeriodStats,
+  PowerSummary,
+  RangeQuery,
+  RiskResponse,
+  SeriesResponse,
+  Settings,
+  StorageData,
+  StorageStats,
+  TrafficSummary,
+} from './types';
+
+export interface VergeApi {
+  getSettings(): Promise<{ settings: Settings; meta: AppMeta }>;
+  updateSettings(patch: Partial<Settings>): Promise<Settings>;
+  openDataDir(): Promise<string>;
+  chooseDataDir(): Promise<{ canceled: boolean; path?: string }>;
+  changeDataDir(target: string): Promise<{ ok: boolean; error?: string; dataDir?: string }>;
+  clearData(): Promise<StorageStats>;
+  exportCsv(payload: { fileName: string; content: string; filePath?: string }): Promise<{ canceled: boolean; path?: string }>;
+  restartCapture(): Promise<CaptureSummary>;
+  getOverview(): Promise<Overview>;
+  getTraffic(query: RangeQuery): Promise<TrafficSummary>;
+  getTrafficSeries(
+    query: RangeQuery,
+    appIds: string[],
+  ): Promise<
+    SeriesResponse<{
+      up: number[];
+      down: number[];
+      ownUp: number[];
+      ownDown: number[];
+      systemUp: number[];
+      systemDown: number[];
+    }>
+  >;
+  getPower(query: RangeQuery): Promise<PowerSummary>;
+  getPowerSeries(query: RangeQuery, appIds: string[]): Promise<SeriesResponse<{ total: number[] }>>;
+  getHardware(query: RangeQuery): Promise<HardwareSummary>;
+  getLive(): Promise<LiveData>;
+  getStorage(): Promise<StorageData>;
+  getPeriodStats(days: number): Promise<PeriodStats>;
+  getRisk(query: RangeQuery): Promise<RiskResponse>;
+  quitApp(): Promise<void>;
+  getIcons(paths: string[]): Promise<Record<string, string | null>>;
+  refreshClash(): Promise<ClashStatus>;
+  minimizeWindow(): void;
+  toggleMaximize(): void;
+  closeWindow(): void;
+  isMaximized(): Promise<boolean>;
+  onMaximizedChange(cb: (maximized: boolean) => void): () => void;
+}
+
+declare global {
+  interface Window {
+    netscope: VergeApi;
+  }
+}
+
+const ns: VergeApi = window.netscope;
+
+/**
+ * Thin facade over the preload bridge. Keeps direct method references so the
+ * renderer can spread them safely, and guards optional new IPC methods so an
+ * older helper/preload cannot crash the whole UI.
+ */
+export const api: VergeApi = {
+  ...ns,
+  getHardware: (query: RangeQuery): Promise<HardwareSummary> => {
+    if (typeof ns.getHardware === 'function') return ns.getHardware(query);
+    return Promise.reject(new Error('当前版本主进程尚未提供 getHardware 接口'));
+  },
+  refreshClash: (): Promise<ClashStatus> => ns.refreshClash(),
+  getPeriodStats: (days: number): Promise<PeriodStats> => {
+    if (typeof ns.getPeriodStats === 'function') return ns.getPeriodStats(days);
+    return Promise.reject(new Error('当前版本主进程尚未提供 getPeriodStats 接口'));
+  },
+  getRisk: (query: RangeQuery): Promise<RiskResponse> => {
+    if (typeof ns.getRisk === 'function') return ns.getRisk(query);
+    return Promise.reject(new Error('当前版本主进程尚未提供 getRisk 接口'));
+  },
+  quitApp: (): Promise<void> => {
+    if (typeof ns.quitApp === 'function') return ns.quitApp();
+    return Promise.reject(new Error('当前版本主进程尚未提供 quitApp 接口'));
+  },
+  chooseDataDir: (): Promise<{ canceled: boolean; path?: string }> => {
+    if (typeof ns.chooseDataDir === 'function') return ns.chooseDataDir();
+    return Promise.reject(new Error('当前版本主进程尚未提供 chooseDataDir 接口'));
+  },
+  changeDataDir: (target: string): Promise<{ ok: boolean; error?: string; dataDir?: string }> => {
+    if (typeof ns.changeDataDir === 'function') return ns.changeDataDir(target);
+    return Promise.reject(new Error('当前版本主进程尚未提供 changeDataDir 接口'));
+  },
+};

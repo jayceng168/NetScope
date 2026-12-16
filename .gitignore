@@ -1,0 +1,18 @@
+# Dependencies and build output
+node_modules/
+dist/
+dist-electron/
+release/
+probe/
+.agent-teams/
+
+# .NET build artifacts
+capture/**/bin/
+capture/**/obj/
+capture/publish/
+
+# Local logs and temp files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
