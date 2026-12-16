@@ -17,7 +17,11 @@
 
 ## 安装与运行
 
-直接运行安装程序：
+从 GitHub Releases 下载安装包：
+
+https://github.com/jayceng168/NetScope/releases/tag/v1.0.0
+
+或直接运行本地构建输出：
 
 ```
 release\NetScope-1.0.0-setup.exe
