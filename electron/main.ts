@@ -5,6 +5,7 @@ import { AppDatabase, HardwareSummary, RangeQuery, retentionCutoffMinute, resolv
 import { CaptureService } from './capture';
 import { ProxySoftwareClient } from './proxy';
 import { resolveAppMeta } from './names';
+import { TrafficLimitService } from './limits';
 
 interface Settings {
   retentionDays: number;
@@ -14,7 +15,7 @@ interface Settings {
   cpuTdp: number | null;
   /** 是否读取系统记录（SRUM 网络使用 + 能耗记录）用于回填本软件未记录到的时段 */
   readSystemRecords: boolean;
-  /** 静默模式：开机静默启动；退出/关闭窗口会关闭前台界面与托盘图标，后台采集继续 */
+  /** 静默模式：开机静默启动；关闭窗口同样最小化到系统托盘，后台采集继续 */
   silentMode: boolean;
 }
 
@@ -80,6 +81,7 @@ let tray: Tray | null = null;
 let db: AppDatabase;
 let capture: CaptureService;
 let proxyClient: ProxySoftwareClient;
+let limitService: TrafficLimitService;
 let settings: Settings = { ...DEFAULT_SETTINGS };
 let settingsFile = '';
 let isQuitting = false;
@@ -252,12 +254,8 @@ function createWindow(): void {
   mainWindow.on('hide', () => capture?.setActive(false));
   mainWindow.on('close', (e) => {
     if (isQuitting) return;
-    if (settings.silentMode) {
-      e.preventDefault();
-      closeForegroundForSilent();
-      return;
-    }
-    if (settings.closeToTray) {
+    // 关闭窗口统一最小化到系统托盘（无论是否开启静默后台运行）。
+    if (settings.closeToTray || settings.silentMode) {
       e.preventDefault();
       mainWindow?.hide();
     }
@@ -269,7 +267,7 @@ function createWindow(): void {
 }
 
 function showMainWindow(): void {
-  if (!settings.silentMode && !tray) createTray();
+  if (!tray) createTray();
   if (!mainWindow) {
     createWindow();
     return;
@@ -402,7 +400,7 @@ async function switchDataDir(target: string): Promise<{ ok: boolean; error?: str
       /* ignore */
     }
     fs.mkdirSync(target, { recursive: true });
-    for (const name of ['netscope.db', 'netscope.db-wal', 'netscope.db-shm', 'settings.json', 'capture.log']) {
+    for (const name of ['netscope.db', 'netscope.db-wal', 'netscope.db-shm', 'settings.json', 'capture.log', 'traffic-limits.json']) {
       const src = path.join(current, name);
       if (fs.existsSync(src)) fs.copyFileSync(src, path.join(target, name));
     }
@@ -448,14 +446,7 @@ function registerIpc(): void {
     const prev = settings;
     settings = normalizeSettings({ ...settings, ...patch });
     saveSettings();
-    if (settings.silentMode !== prev.silentMode) {
-      if (settings.silentMode) {
-        try { tray?.destroy(); } catch { /* ignore */ }
-        tray = null;
-      } else if (mainWindow && !tray) {
-        createTray();
-      }
-    }
+    if (settings.silentMode !== prev.silentMode && !tray) createTray();
     if (settings.launchAtLogin !== prev.launchAtLogin || settings.silentMode !== prev.silentMode) applyLoginSetting();
     if (settings.retentionDays !== prev.retentionDays) {
       pruneNow();
@@ -599,6 +590,13 @@ function registerIpc(): void {
     return { range, events: db.getRiskEvents(range), stats: db.getRiskStats(range) };
   });
 
+  ipcMain.handle('limits:get', () => limitService.getState());
+  ipcMain.handle('limits:save', async (_e, rules: unknown) => {
+    limitService.setRules(rules);
+    await limitService.reconcile(true);
+    return limitService.getState();
+  });
+
   ipcMain.handle('data:live', () => ({
     now: Date.now(),
     live: capture.getLiveEnriched(),
@@ -654,6 +652,11 @@ async function shutdown(): Promise<void> {
   if (trayTimer) clearInterval(trayTimer);
   if (pruneTimer) clearInterval(pruneTimer);
   try {
+    await limitService.stop();
+  } catch {
+    /* ignore */
+  }
+  try {
     await capture.stop();
   } catch {
     /* ignore */
@@ -681,15 +684,15 @@ if (!gotLock) {
       readSystemRecords: settings.readSystemRecords,
     });
     proxyClient = new ProxySoftwareClient();
+    limitService = new TrafficLimitService(path.join(app.getPath('userData'), 'traffic-limits.json'), db);
     registerIpc();
     const silentStart = process.argv.includes('--silent');
-    if (!silentStart) {
-      createWindow();
-      if (!settings.silentMode) createTray();
-    }
+    if (!silentStart) createWindow();
+    createTray();
     applyLoginSetting();
     proxyClient.start();
     capture.start();
+    limitService.start(5000);
     pruneTimer = setInterval(() => pruneNow(), 30 * 60 * 1000);
     trayTimer = setInterval(() => updateTray(), 10000);
   });

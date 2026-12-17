@@ -274,15 +274,21 @@ public sealed class HardwareMonitor : IDisposable
         string gpuName = lhm?.GpuName ?? "";
         string gpuPowerSensor = lhm?.GpuPowerSensor ?? "";
         ComponentSample gpuComp;
+        var smi = GetNvidiaSmiCached(nowMs);
         if (lhm?.GpuPowerW is double gpuP && gpuP > LhmMinValidWatts)
         {
-            lock (_smiLock) { _smiStatus = "not-needed"; }
+            if (smi != null && smi.Ok)
+            {
+                gpuTemp ??= smi.TempC;
+                gpuFanPercent ??= smi.FanPercent;
+                gpuUtil = smi.UtilPercent;
+                gpuMemUsedMb = smi.MemoryUsedMb;
+            }
             gpuComp = new ComponentSample("gpu", "GPU", Round2(gpuP), "measured", TempOrNull(gpuTemp),
                 $"LHM {gpuPowerSensor} 实测" + (gpuName.Length > 0 ? $" · {gpuName}" : ""));
         }
         else
         {
-            var smi = GetNvidiaSmiCached(nowMs);
             if (smi != null && smi.Ok && smi.PowerW is double sp && sp > LhmMinValidWatts)
             {
                 gpuTemp ??= smi.TempC;
@@ -891,6 +897,7 @@ public sealed class HardwareMonitor : IDisposable
                 totalWatts = _totalWatts,
                 components = comps.Select(ProjectComponent).ToList(),
                 battery = ProjectBattery(_battery),
+                sensors = new Dictionary<string, object?>(_sensors),
             };
         }
     }

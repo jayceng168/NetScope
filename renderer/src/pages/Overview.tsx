@@ -41,6 +41,12 @@ export interface RealtimePoint {
   t: number;
   down: number;
   up: number;
+  power?: number;
+  cpu?: number;
+  gpu?: number | null;
+  mem?: number | null;
+  memUsedGb?: number | null;
+  memTotalGb?: number | null;
 }
 
 interface Props {
@@ -131,6 +137,18 @@ export default function OverviewPage({ overview, realtime, icons, ensureIcons, o
   const upRate = live?.totalUpRate ?? 0;
   const battery = live?.power ?? capture?.power ?? null;
   const hwLive = live?.hardware ?? null;
+  const latestRealtime = realtime.length ? realtime[realtime.length - 1] : null;
+  const hwSensors = (overview?.capture?.hardware?.sensors ?? {}) as Record<string, unknown>;
+  const numOrNull = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const cpuUsage = latestRealtime?.cpu ?? live?.cpu?.totalPercent ?? numOrNull(hwSensors.cpuUtilPercent);
+  const gpuUsage = latestRealtime?.gpu ?? numOrNull(hwSensors.gpuUtilPercent);
+  const memUsage = latestRealtime?.mem ?? numOrNull(hwSensors.memoryUsagePercent);
+  const memUsedGb = latestRealtime?.memUsedGb ?? numOrNull(hwSensors.memoryUsedGb);
+  const memTotalGb = latestRealtime?.memTotalGb ?? numOrNull(hwSensors.memoryTotalGb);
+  const usagePct = (value: number | null | undefined) =>
+    value == null || !Number.isFinite(value) ? '—' : `${Math.round(value)}%`;
+  const usageWidth = (value: number | null | undefined) => Math.max(0, Math.min(100, value ?? 0));
 
   const exit = describeNetworkExit({
     tun: capture?.tun ?? live?.tun,
@@ -238,6 +256,7 @@ export default function OverviewPage({ overview, realtime, icons, ensureIcons, o
       )}
 
       <div className="hero-grid">
+        <div className="hero-main-col">
         <SectionCard
           className="hero-live"
           title={
@@ -342,6 +361,97 @@ export default function OverviewPage({ overview, realtime, icons, ensureIcons, o
             </span>
           </div>
         </SectionCard>
+
+        <SectionCard
+          className="hero-power"
+          title={
+            <span className="title-with-icon">
+              <Zap size={17} /> 实时功耗
+            </span>
+          }
+          subtitle={`硬件传感器实时采样，整机总功耗与分项 · 最近 ${Math.max(1, realtime.length)} 秒`}
+          extra={
+            <div className="live-badges">
+              <span className="live-rate power">
+                <Zap size={14} /> {hwLive ? formatWatts(hwLive.totalWatts) : '—'}
+              </span>
+            </div>
+          }
+        >
+          <div className="hero-chart hero-power-chart">
+            {realtime.length >= 2 ? (
+              <ResponsiveContainer width="100%" height={160}>
+                <AreaChart data={realtime} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id="gradPower" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#f59e0b" stopOpacity={0.32} />
+                      <stop offset="100%" stopColor="#f59e0b" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--grid-line)" />
+                  <XAxis
+                    dataKey="t"
+                    tickFormatter={(v: number) => formatTime(v)}
+                    tick={{ fontSize: 11, fill: 'var(--text-3)' }}
+                    axisLine={false}
+                    tickLine={false}
+                    minTickGap={40}
+                  />
+                  <YAxis
+                    width={72}
+                    tickFormatter={(v: number) => formatWatts(v)}
+                    tick={{ fontSize: 11, fill: 'var(--text-3)' }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    content={(p: any) => (
+                      <ChartTip
+                        {...p}
+                        title={p?.label ? formatTime(Number(p.label)) : ''}
+                        format={(e) => ({
+                          label: '整机功耗',
+                          value: formatWatts(Number(e.value ?? 0)),
+                          color: '#f59e0b',
+                        })}
+                      />
+                    )}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="power"
+                    name="整机功耗"
+                    stroke="#f59e0b"
+                    strokeWidth={2}
+                    fill="url(#gradPower)"
+                    isAnimationActive={false}
+                    dot={false}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            ) : (
+              <EmptyState
+                icon={<Zap size={26} />}
+                title={capture?.ready ? '正在采集实时功耗…' : '等待硬件传感器就绪'}
+                desc="采集服务就绪后，这里会每秒刷新整机总功耗与分项。"
+              />
+            )}
+          </div>
+          <div className="hero-legend">
+            <span>
+              <i className="legend-dot" style={{ background: '#f59e0b' }} /> 整机总功耗
+            </span>
+            <span className="hero-legend-note">
+              <Clock size={13} /> 当前 {hwLive ? formatWatts(hwLive.totalWatts) : '—'}
+            </span>
+            {hwLive?.components?.slice(0, 4).map((c) => (
+              <span key={c.id}>
+                {c.label} {formatWatts(c.watts)}
+              </span>
+            ))}
+          </div>
+        </SectionCard>
+        </div>
 
         <SectionCard
           className="hero-status"
@@ -455,6 +565,40 @@ export default function OverviewPage({ overview, realtime, icons, ensureIcons, o
                 </span>
               </div>
             )}
+          </div>
+          <div className="resource-usage" aria-label="系统资源占用">
+            <div className="resource-usage-title">
+              <Activity size={13} /> 系统资源占用
+              <span>实时</span>
+            </div>
+            <div className="resource-usage-grid">
+              <div className="resource-item">
+                <div className="resource-item-head">
+                  <span className="resource-item-label"><Cpu size={13} /> CPU</span>
+                  <span className="resource-item-val">{usagePct(cpuUsage)}</span>
+                </div>
+                <span className="resource-bar"><i style={{ width: `${usageWidth(cpuUsage)}%` }} /></span>
+                <span className="resource-sub">{live?.cpu?.cores ? `${live.cpu.cores} 核` : '实时占用'}</span>
+              </div>
+              <div className="resource-item">
+                <div className="resource-item-head">
+                  <span className="resource-item-label"><Gauge size={13} /> GPU</span>
+                  <span className="resource-item-val">{usagePct(gpuUsage)}</span>
+                </div>
+                <span className="resource-bar"><i style={{ width: `${usageWidth(gpuUsage)}%` }} /></span>
+                <span className="resource-sub">实时占用</span>
+              </div>
+              <div className="resource-item">
+                <div className="resource-item-head">
+                  <span className="resource-item-label"><Layers size={13} /> 内存</span>
+                  <span className="resource-item-val">{usagePct(memUsage)}</span>
+                </div>
+                <span className="resource-bar"><i style={{ width: `${usageWidth(memUsage)}%` }} /></span>
+                <span className="resource-sub">
+                  {memUsedGb != null && memTotalGb != null ? `${memUsedGb.toFixed(1)} / ${memTotalGb.toFixed(1)} GB` : '—'}
+                </span>
+              </div>
+            </div>
           </div>
           <div className="capture-hint">
             全部软件流量通过 ETW 捕获真实进程的网络收发字节，直连 / 代理 / TUN 均计入；软件功耗由 Windows SRUM 能耗数据按进程归属估算；整机功耗由硬件传感器 + 模型估算，代理软件检测仅用于辅助展示出口。

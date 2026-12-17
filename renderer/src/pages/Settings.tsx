@@ -141,7 +141,7 @@ function SettingsPage({ settings, meta, capture, onSettingsChanged, onDataCleare
           ? '已开启：其它本机回环流量将额外计入，采集服务正在自动重启以生效'
           : '已关闭：仅代理端口回环计入，采集服务正在自动重启以生效';
       } else {
-        message = value ? '已开启静默后台运行：点击「退出」或关闭窗口会关闭前台界面，后台继续记录' : '已关闭静默后台运行';
+        message = value ? '已开启静默后台运行：关闭窗口会最小化到系统托盘，后台继续记录' : '已关闭静默后台运行';
       }
       toast(message, 'ok');
     } catch (e) {
@@ -389,7 +389,7 @@ function SettingsPage({ settings, meta, capture, onSettingsChanged, onDataCleare
           <div className="setting-row">
             <div>
               <div className="setting-row-title">关闭窗口时最小化到系统托盘</div>
-              <div className="setting-row-desc">开启后点击关闭按钮仅隐藏窗口，采集服务继续在后台运行；可在托盘图标右键菜单中选择「退出」彻底退出。开启「静默后台运行」时，点击「退出」或关闭窗口会关闭前台窗口与托盘图标，后台采集继续运行。</div>
+              <div className="setting-row-desc">开启后点击关闭按钮仅隐藏窗口到系统托盘，采集服务继续在后台运行；可在托盘图标右键菜单中选择「退出」彻底退出。此行为对「静默后台运行」同样生效，关闭窗口始终最小化到系统托盘。</div>
             </div>
             <Toggle
               checked={settings.closeToTray}
@@ -401,8 +401,8 @@ function SettingsPage({ settings, meta, capture, onSettingsChanged, onDataCleare
             <div>
               <div className="setting-row-title">静默后台运行</div>
               <div className="setting-row-desc">
-                开启后：开机自动静默启动（不显示主窗口、不显示托盘图标）；点击「退出」或关闭窗口会关闭前台界面（窗口与托盘图标），后台记录继续运行。需要查看界面时从开始菜单再次启动
-                NetScope 即可。静默模式下强制开启开机自启。
+                开启后：开机自动静默启动（不显示主窗口，可在系统托盘看到图标）；关闭窗口同样最小化到系统托盘。点击「退出」会关闭前台界面（窗口与托盘图标），后台记录继续运行。需要查看界面时从
+                系统托盘或开始菜单再次启动 NetScope 即可。静默模式下强制开启开机自启。
               </div>
             </div>
             <div className="setting-toggle-wrap">
@@ -663,7 +663,7 @@ function SettingsPage({ settings, meta, capture, onSettingsChanged, onDataCleare
             <p>
               代理软件（如 Clash Verge 等）仅作为<strong>可选的代理软件检测</strong>：用于识别代理监听端口、把流量拆分为代理 / 直连，并在检测到外部控制接口时只读展示当前模式、节点与实时连接；未安装或未启动任何代理软件时，全流量与功耗统计仍可独立工作。
               历史记录默认保留最近 7 天，可在上方调整，不设上限（最大 36500 天，约 100 年）；调整后超出新保留期的数据会被立即清理。软件版本 {meta?.version ? `v${meta.version}` : '—'}。
-              「静默后台运行」开启后：开机自动静默启动（不显示主窗口、不显示托盘图标）；点击「退出」或关闭窗口会关闭前台界面（窗口与托盘图标），后台记录继续运行；需要查看界面时从开始菜单再次启动 NetScope 即可。静默模式下强制开启开机自启。
+              「静默后台运行」开启后：开机自动静默启动（不显示主窗口，可在系统托盘看到图标）；关闭窗口同样最小化到系统托盘；点击「退出」会关闭前台界面（窗口与托盘图标），后台记录继续运行；需要查看界面时从系统托盘或开始菜单再次启动 NetScope 即可。静默模式下强制开启开机自启。
             </p>
           </div>
         </div>

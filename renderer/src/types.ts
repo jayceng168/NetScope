@@ -214,6 +214,7 @@ export interface HardwareLive {
   totalWatts: number;
   components: HardwareLiveComponent[];
   battery: HardwareBattery;
+  sensors?: Record<string, unknown>;
 }
 
 export interface HardwareStatus {
@@ -520,6 +521,37 @@ export interface StorageData {
 export interface SeriesResponse<T> {
   range: ResolvedRange;
   series: Record<string, T>;
+}
+
+export interface TrafficLimitRule {
+  id: string;
+  appIds: string[];
+  appNames: string[];
+  quotaBytes: number | null;
+  speedBps: number | null;
+  startDate: string | null;
+  endDate: string | null;
+  startTime: string | null;
+  endTime: string | null;
+  weekdays: number[];
+  enabled: boolean;
+  createdAt: number;
+}
+
+export interface TrafficLimitStatus {
+  id: string;
+  activeNow: boolean;
+  quotaUsedBytes: number;
+  quotaExceeded: boolean;
+  speedApplied: boolean;
+  blocked: boolean;
+  error: string | null;
+}
+
+export interface TrafficLimitState {
+  rules: TrafficLimitRule[];
+  statuses: TrafficLimitStatus[];
+  enforcement: string;
 }
 
 export type PageId = 'overview' | 'traffic' | 'power' | 'risk' | 'live' | 'settings';

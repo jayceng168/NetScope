@@ -13,6 +13,8 @@ import type {
   Settings,
   StorageData,
   StorageStats,
+  TrafficLimitRule,
+  TrafficLimitState,
   TrafficSummary,
 } from './types';
 
@@ -47,6 +49,8 @@ export interface VergeApi {
   getStorage(): Promise<StorageData>;
   getPeriodStats(days: number): Promise<PeriodStats>;
   getRisk(query: RangeQuery): Promise<RiskResponse>;
+  getTrafficLimits(): Promise<TrafficLimitState>;
+  saveTrafficLimits(rules: TrafficLimitRule[]): Promise<TrafficLimitState>;
   quitApp(): Promise<void>;
   getIcons(paths: string[]): Promise<Record<string, string | null>>;
   refreshClash(): Promise<ClashStatus>;
@@ -84,6 +88,14 @@ export const api: VergeApi = {
   getRisk: (query: RangeQuery): Promise<RiskResponse> => {
     if (typeof ns.getRisk === 'function') return ns.getRisk(query);
     return Promise.reject(new Error('当前版本主进程尚未提供 getRisk 接口'));
+  },
+  getTrafficLimits: (): Promise<TrafficLimitState> => {
+    if (typeof ns.getTrafficLimits === 'function') return ns.getTrafficLimits();
+    return Promise.reject(new Error('当前版本主进程尚未提供 getTrafficLimits 接口'));
+  },
+  saveTrafficLimits: (rules: TrafficLimitRule[]): Promise<TrafficLimitState> => {
+    if (typeof ns.saveTrafficLimits === 'function') return ns.saveTrafficLimits(rules);
+    return Promise.reject(new Error('当前版本主进程尚未提供 saveTrafficLimits 接口'));
   },
   quitApp: (): Promise<void> => {
     if (typeof ns.quitApp === 'function') return ns.quitApp();

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowDown, Download, FileDown, Globe, Network, Search, TrendingUp, Upload } from 'lucide-react';
+import { ArrowDown, Download, FileDown, Gauge, Globe, Network, Plus, Search, Trash2, TrendingUp, Upload } from 'lucide-react';
 import {
   Area,
   AreaChart,
@@ -15,11 +15,12 @@ import {
   YAxis,
 } from 'recharts';
 import { api } from '../api';
-import type { RangeQuery, TrafficApp, TrafficSummary } from '../types';
+import type { RangeQuery, TrafficApp, TrafficLimitRule, TrafficLimitState, TrafficSummary } from '../types';
 import {
   AppIcon,
   ChartTip,
   EmptyState,
+  Modal,
   Notice,
   Pager,
   Segmented,
@@ -44,6 +45,23 @@ interface Props {
 type SortKey = 'name' | 'down' | 'up' | 'total' | 'proxy' | 'direct';
 type TrafficSourceView = 'all' | 'own' | 'system';
 
+const LIMIT_WEEKDAYS = [
+  { value: 1, label: '一' },
+  { value: 2, label: '二' },
+  { value: 3, label: '三' },
+  { value: 4, label: '四' },
+  { value: 5, label: '五' },
+  { value: 6, label: '六' },
+  { value: 0, label: '日' },
+];
+
+function limitRuleSummary(r: TrafficLimitRule): string {
+  const parts: string[] = [];
+  if (r.quotaBytes != null) parts.push(`流量上限 ${formatBytes(r.quotaBytes)}`);
+  if (r.speedBps != null) parts.push(`速度上限 ${formatBytes(r.speedBps)}/s`);
+  return parts.join(' · ') || '未设置上限';
+}
+
 interface SeriesMap {
   [appId: string]: {
     up: number[];
@@ -65,6 +83,20 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
   const [sortDir, setSortDir] = React.useState<'desc' | 'asc'>('desc');
   const [keyword, setKeyword] = React.useState('');
   const [sourceView, setSourceView] = React.useState<TrafficSourceView>('all');
+  const [limitState, setLimitState] = React.useState<TrafficLimitState>({ rules: [], statuses: [], enforcement: '' });
+  const [limitSelected, setLimitSelected] = React.useState<string[]>([]);
+  const [limitDialogOpen, setLimitDialogOpen] = React.useState(false);
+  const [limitEditingId, setLimitEditingId] = React.useState<string | null>(null);
+  const [limitQuota, setLimitQuota] = React.useState('');
+  const [limitQuotaUnit, setLimitQuotaUnit] = React.useState<'MB' | 'GB'>('GB');
+  const [limitSpeed, setLimitSpeed] = React.useState('');
+  const [limitSpeedUnit, setLimitSpeedUnit] = React.useState<'KB/s' | 'MB/s'>('MB/s');
+  const [limitStartDate, setLimitStartDate] = React.useState('');
+  const [limitEndDate, setLimitEndDate] = React.useState('');
+  const [limitStartTime, setLimitStartTime] = React.useState('');
+  const [limitEndTime, setLimitEndTime] = React.useState('');
+  const [limitWeekdays, setLimitWeekdays] = React.useState<number[]>([]);
+  const [limitSaving, setLimitSaving] = React.useState(false);
 
   const qKey = `${query.preset ?? 'today'}|${query.days ?? ''}|${query.from ?? ''}|${query.to ?? ''}|${retentionDays}|${refreshKey}`;
 
@@ -90,6 +122,20 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
     const timer = setInterval(() => void load(), 5000);
     return () => clearInterval(timer);
   }, [load]);
+
+  const reloadLimits = React.useCallback(async () => {
+    try {
+      setLimitState(await api.getTrafficLimits());
+    } catch {
+      /* keep last state */
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void reloadLimits();
+    const timer = setInterval(() => void reloadLimits(), 5000);
+    return () => clearInterval(timer);
+  }, [reloadLimits]);
 
   const viewData = React.useMemo(() => {
     if (!summary) return null;
@@ -226,6 +272,138 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
 
   const { page, pages, slice, setPage } = usePaged(sorted, 12);
   const [exporting, setExporting] = React.useState(false);
+
+  const limitRuleForApp = React.useMemo(() => {
+    const m = new Map<string, TrafficLimitRule>();
+    for (const r of limitState.rules) for (const id of r.appIds) if (!m.has(id)) m.set(id, r);
+    return m;
+  }, [limitState.rules]);
+  const allLimitSelected = sorted.length > 0 && sorted.every((a) => limitSelected.includes(a.appId));
+  const toggleLimitSelect = (id: string) => {
+    setLimitSelected((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+  };
+  const toggleAllLimitSelect = () => {
+    setLimitSelected(allLimitSelected ? [] : sorted.map((a) => a.appId));
+  };
+
+  const resetLimitForm = () => {
+    setLimitEditingId(null);
+    setLimitQuota('');
+    setLimitQuotaUnit('GB');
+    setLimitSpeed('');
+    setLimitSpeedUnit('MB/s');
+    setLimitStartDate('');
+    setLimitEndDate('');
+    setLimitStartTime('');
+    setLimitEndTime('');
+    setLimitWeekdays([]);
+  };
+  const openLimitDialog = (rule?: TrafficLimitRule) => {
+    if (rule) {
+      setLimitEditingId(rule.id);
+      setLimitSelected(rule.appIds);
+      setLimitQuota(rule.quotaBytes != null ? String(Number((rule.quotaBytes / 1024 ** 3).toFixed(2))) : '');
+      setLimitQuotaUnit('GB');
+      setLimitSpeed(rule.speedBps != null ? String(Number((rule.speedBps / 1024 ** 2).toFixed(2))) : '');
+      setLimitSpeedUnit('MB/s');
+      setLimitStartDate(rule.startDate ?? '');
+      setLimitEndDate(rule.endDate ?? '');
+      setLimitStartTime(rule.startTime ?? '');
+      setLimitEndTime(rule.endTime ?? '');
+      setLimitWeekdays(rule.weekdays ?? []);
+    } else {
+      resetLimitForm();
+      if (limitSelected.length === 0) {
+        toast('请先在排行表中勾选要限制的应用（可用表头全选）', 'info');
+        return;
+      }
+    }
+    setLimitDialogOpen(true);
+  };
+
+  const saveLimitRule = async () => {
+    const editing = limitEditingId ? limitState.rules.find((r) => r.id === limitEditingId) : undefined;
+    if (limitSelected.length === 0) {
+      toast('请先勾选要限制的应用', 'info');
+      return;
+    }
+    const quotaNum = limitQuota.trim() === '' ? null : Number(limitQuota);
+    const speedNum = limitSpeed.trim() === '' ? null : Number(limitSpeed);
+    if (quotaNum != null && (!Number.isFinite(quotaNum) || quotaNum <= 0)) {
+      toast('请输入大于 0 的流量上限，或留空表示不限', 'err');
+      return;
+    }
+    if (speedNum != null && (!Number.isFinite(speedNum) || speedNum <= 0)) {
+      toast('请输入大于 0 的速度上限，或留空表示不限', 'err');
+      return;
+    }
+    if (quotaNum == null && speedNum == null) {
+      toast('至少填写流量上限或速度上限中的一项', 'err');
+      return;
+    }
+    if ((limitStartDate && !limitEndDate) || (!limitStartDate && limitEndDate)) {
+      toast('日期范围的开始和结束日期需要同时填写（或都留空）', 'err');
+      return;
+    }
+    if (limitStartDate && limitEndDate && limitStartDate > limitEndDate) {
+      toast('开始日期不能晚于结束日期', 'err');
+      return;
+    }
+    if ((!!limitStartTime && !limitEndTime) || (!limitStartTime && !!limitEndTime)) {
+      toast('每日时段的开始和结束时间需要同时填写（或都留空）', 'err');
+      return;
+    }
+    const quotaBytes = quotaNum == null ? null : Math.round(quotaNum * (limitQuotaUnit === 'GB' ? 1024 ** 3 : 1024 ** 2));
+    const speedBps = speedNum == null ? null : Math.round(speedNum * (limitSpeedUnit === 'MB/s' ? 1024 ** 2 : 1024));
+    const appNames = limitSelected.map((id) => apps.find((a) => a.appId === id)?.name ?? id);
+    const rule: TrafficLimitRule = {
+      id: editing?.id ?? `limit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      appIds: [...limitSelected],
+      appNames,
+      quotaBytes,
+      speedBps,
+      startDate: limitStartDate || null,
+      endDate: limitEndDate || null,
+      startTime: limitStartTime || null,
+      endTime: limitEndTime || null,
+      weekdays: limitWeekdays,
+      enabled: editing?.enabled ?? true,
+      createdAt: editing?.createdAt ?? Date.now(),
+    };
+    const next = editing
+      ? limitState.rules.map((r) => (r.id === editing.id ? rule : r))
+      : [...limitState.rules, rule];
+    setLimitSaving(true);
+    try {
+      const state = await api.saveTrafficLimits(next);
+      setLimitState(state);
+      setLimitDialogOpen(false);
+      toast(editing ? '限制规则已更新' : '限制规则已保存', 'ok');
+    } catch (e) {
+      toast(`保存限制规则失败：${e instanceof Error ? e.message : String(e)}`, 'err');
+    } finally {
+      setLimitSaving(false);
+    }
+  };
+
+  const deleteLimitRule = async (rule: TrafficLimitRule) => {
+    try {
+      const state = await api.saveTrafficLimits(limitState.rules.filter((r) => r.id !== rule.id));
+      setLimitState(state);
+      toast('限制规则已删除', 'ok');
+    } catch (e) {
+      toast(`删除限制规则失败：${e instanceof Error ? e.message : String(e)}`, 'err');
+    }
+  };
+
+  const toggleLimitRule = async (rule: TrafficLimitRule) => {
+    try {
+      const state = await api.saveTrafficLimits(limitState.rules.map((r) => (r.id === rule.id ? { ...r, enabled: !r.enabled } : r)));
+      setLimitState(state);
+    } catch (e) {
+      toast(`切换限制规则失败：${e instanceof Error ? e.message : String(e)}`, 'err');
+    }
+  };
 
   const exportCsv = async () => {
     if (!summary || sorted.length === 0) {
@@ -768,11 +946,21 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
             }
             bodyClass="table-card-body"
           >
+            <div className="limit-toolbar">
+              <span className="limit-toolbar-count">已选 {limitSelected.length} 款</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => openLimitDialog()}>
+                <Gauge size={14} /> 设置流量 / 速度限制
+              </button>
+              <span className="limit-toolbar-hint">勾选「限」列复选框（可表头全选、单选或多选）→ 为所选应用设置流量上限 / 速度上限及生效日期、时段、星期</span>
+            </div>
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
                     <th className="col-check" />
+                    <th className="col-check" title="勾选后可为这些应用设置流量 / 速度限制">
+                      <input type="checkbox" aria-label="全选限制对象" checked={allLimitSelected} onChange={toggleAllLimitSelect} />
+                    </th>
                     <th className="col-app sortable" onClick={() => onSort('name')}>
                       应用{sortArrow('name')}
                     </th>
@@ -820,6 +1008,14 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
                             )}
                           </button>
                         </td>
+                        <td className="col-check">
+                          <input
+                            type="checkbox"
+                            aria-label={`${a.name} 加入限制选择`}
+                            checked={limitSelected.includes(a.appId)}
+                            onChange={() => toggleLimitSelect(a.appId)}
+                          />
+                        </td>
                         <td className="col-app">
                           <div className="app-cell">
                             <AppIcon name={a.name} path={a.path} icons={icons} size={32} />
@@ -827,6 +1023,7 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
                               <span className="app-cell-name" title={a.name}>
                                 {a.name}
                               </span>
+                              {limitRuleForApp.has(a.appId) && <span className="limit-badge">已设限</span>}
                               {a.path && (
                                 <span className="app-cell-path" title={a.path}>
                                   {a.path}
@@ -874,7 +1071,7 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
                   })}
                   {slice.length === 0 && (
                     <tr>
-                      <td colSpan={isSystemView ? 6 : 9}>
+                      <td colSpan={isSystemView ? 7 : 10}>
                         <EmptyState title="没有匹配的应用" desc="试试其他关键词。" />
                       </td>
                     </tr>
@@ -883,6 +1080,54 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
               </table>
             </div>
             <Pager page={page} pages={pages} onChange={setPage} total={sorted.length} />
+          </SectionCard>
+
+          <SectionCard
+            className="limit-rules-card"
+            title="流量 / 速度限制"
+            subtitle={`已配置 ${limitState.rules.length} 条规则 · 流量达上限 → 阻断该应用联网 · 速度上限 → Windows QoS 限速 · 每 5 秒核对生效`}
+          >
+            {limitState.rules.length === 0 ? (
+              <EmptyState title="还没有流量限制规则" desc="在「应用流量排行」里勾选应用，再点「设置流量 / 速度限制」。" />
+            ) : (
+              <div className="limit-rule-list">
+                {limitState.rules.map((r) => {
+                  const st = limitState.statuses.find((s) => s.id === r.id);
+                  const dateText = r.startDate || r.endDate ? `${r.startDate ?? '不限'} → ${r.endDate ?? '不限'}` : '不限日期';
+                  const timeText = r.startTime && r.endTime ? `每日 ${r.startTime}–${r.endTime}` : '全天';
+                  const weekText = r.weekdays.length
+                    ? `周${r.weekdays.map((w) => LIMIT_WEEKDAYS.find((x) => x.value === w)?.label ?? w).join('、')}`
+                    : '每天';
+                  return (
+                    <div key={r.id} className={`limit-rule ${r.enabled ? '' : 'limit-rule-off'}`}>
+                      <div className="limit-rule-main">
+                        <div className="limit-rule-title">
+                          {r.appNames.join('、') || r.appIds.join('、')}
+                          <span className="limit-rule-state">
+                            {!r.enabled
+                              ? '已停用'
+                              : st?.quotaExceeded
+                                ? '已达流量上限，已阻断'
+                                : st?.activeNow
+                                  ? '生效中'
+                                  : '不在生效时间'}
+                          </span>
+                        </div>
+                        <div className="limit-rule-detail">
+                          {limitRuleSummary(r)} · {dateText} · {timeText} · {weekText} · 已用 {formatBytes(st?.quotaUsedBytes ?? 0)}
+                          {st?.error ? ` · 错误：${st.error}` : ''}
+                        </div>
+                      </div>
+                      <div className="limit-rule-actions">
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => openLimitDialog(r)}>编辑</button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void toggleLimitRule(r)}>{r.enabled ? '停用' : '启用'}</button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void deleteLimitRule(r)}><Trash2 size={14} /> 删除</button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </SectionCard>
 
           <SectionCard
@@ -959,6 +1204,72 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
           </SectionCard>
         </>
       )}
+
+      <Modal
+        open={limitDialogOpen}
+        title={limitEditingId ? '编辑流量 / 速度限制' : '设置流量 / 速度限制'}
+        onClose={() => setLimitDialogOpen(false)}
+        width={560}
+        footer={
+          <>
+            <button type="button" className="btn btn-ghost" onClick={() => setLimitDialogOpen(false)} disabled={limitSaving}>取消</button>
+            <button type="button" className="btn btn-primary" onClick={() => void saveLimitRule()} disabled={limitSaving}>
+              {limitSaving && <Spinner size={14} />} 保存规则
+            </button>
+          </>
+        }
+      >
+        <div className="limit-form">
+          <div className="limit-form-selected">已选应用：{limitSelected.map((id) => apps.find((a) => a.appId === id)?.name ?? id).join('、') || '无'}</div>
+          <div className="limit-form-row">
+            <label>流量上限</label>
+            <input type="number" min="0" step="any" value={limitQuota} onChange={(e) => setLimitQuota(e.target.value)} placeholder="留空 = 不限" />
+            <select value={limitQuotaUnit} onChange={(e) => setLimitQuotaUnit(e.target.value as 'MB' | 'GB')}>
+              <option value="GB">GB</option>
+              <option value="MB">MB</option>
+            </select>
+            <span className="limit-form-note">自创建规则起累计，达到后阻断该应用联网</span>
+          </div>
+          <div className="limit-form-row">
+            <label>速度上限</label>
+            <input type="number" min="0" step="any" value={limitSpeed} onChange={(e) => setLimitSpeed(e.target.value)} placeholder="留空 = 不限" />
+            <select value={limitSpeedUnit} onChange={(e) => setLimitSpeedUnit(e.target.value as 'KB/s' | 'MB/s')}>
+              <option value="MB/s">MB/s</option>
+              <option value="KB/s">KB/s</option>
+            </select>
+            <span className="limit-form-note">Windows QoS 策略，仅对所选应用生效</span>
+          </div>
+          <div className="limit-form-row">
+            <label>生效日期</label>
+            <input type="date" value={limitStartDate} onChange={(e) => setLimitStartDate(e.target.value)} />
+            <span>至</span>
+            <input type="date" value={limitEndDate} onChange={(e) => setLimitEndDate(e.target.value)} />
+          </div>
+          <div className="limit-form-row">
+            <label>每日时段</label>
+            <input type="time" value={limitStartTime} onChange={(e) => setLimitStartTime(e.target.value)} />
+            <span>至</span>
+            <input type="time" value={limitEndTime} onChange={(e) => setLimitEndTime(e.target.value)} />
+            <span className="limit-form-note">留空 = 全天（支持跨午夜）</span>
+          </div>
+          <div className="limit-form-row">
+            <label>生效星期</label>
+            <div className="limit-weekday-row">
+              {LIMIT_WEEKDAYS.map((w) => (
+                <button
+                  key={w.value}
+                  type="button"
+                  className={`weekday-btn ${limitWeekdays.includes(w.value) ? 'on' : ''}`}
+                  onClick={() => setLimitWeekdays((cur) => (cur.includes(w.value) ? cur.filter((x) => x !== w.value) : [...cur, w.value]))}
+                >
+                  {w.label}
+                </button>
+              ))}
+            </div>
+            <span className="limit-form-note">不选 = 每天</span>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -845,6 +845,23 @@ export class AppDatabase {
     return map;
   }
 
+  /** 获取应用的可执行文件路径（供流量限制按应用生效）。 */
+  getAppPath(appId: string): string | null {
+    const row = this.db.prepare('SELECT path FROM apps WHERE id = ?').get(appId) as { path: string | null } | undefined;
+    if (row?.path) return row.path;
+    return resolveAppMeta(appId).path;
+  }
+
+  /** 某应用自 sinceMinute（含）起的本地流量合计（字节，up+down）。 */
+  getTrafficUsageSince(appId: string, sinceMinute: number): number {
+    const row = this.db
+      .prepare(
+        'SELECT COALESCE(SUM(up_bytes), 0) + COALESCE(SUM(down_bytes), 0) AS total FROM traffic WHERE app_id = ? AND minute >= ?',
+      )
+      .get(appId, Math.max(0, Math.floor(sinceMinute))) as { total: number } | undefined;
+    return Number(row?.total) || 0;
+  }
+
   private appLabel(appId: string, apps: Map<string, AppRow>): { name: string; path: string | null } {
     const row = apps.get(appId);
     if (row) return { name: row.name, path: row.path };

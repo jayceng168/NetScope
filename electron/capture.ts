@@ -97,6 +97,7 @@ export interface HardwareLive {
   totalWatts: number;
   components: HardwareComponentLive[];
   battery: HardwareBattery;
+  sensors?: Record<string, unknown>;
 }
 
 export interface HardwareStatus {

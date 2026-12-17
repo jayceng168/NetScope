@@ -173,8 +173,24 @@ export default function App() {
         setLiveData(d);
         if (d.live) {
           const l = d.live;
+          const hwSensors = (l.hardware?.sensors ?? {}) as Record<string, unknown>;
+          const sensorNum = (value: unknown): number | null =>
+            typeof value === 'number' && Number.isFinite(value) ? value : null;
           setRealtime((prev) => {
-            const next = [...prev, { t: Date.now(), down: l.totalDownRate, up: l.totalUpRate }];
+            const next = [
+              ...prev,
+              {
+                t: Date.now(),
+                down: l.totalDownRate,
+                up: l.totalUpRate,
+                power: l.hardware?.totalWatts ?? 0,
+                cpu: Math.round((l.cpu?.totalPercent ?? 0) * 10) / 10,
+                gpu: sensorNum(hwSensors.gpuUtilPercent),
+                mem: sensorNum(hwSensors.memoryUsagePercent),
+                memUsedGb: sensorNum(hwSensors.memoryUsedGb),
+                memTotalGb: sensorNum(hwSensors.memoryTotalGb),
+              },
+            ];
             return next.length > 60 ? next.slice(next.length - 60) : next;
           });
         }
