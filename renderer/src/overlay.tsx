@@ -1,0 +1,100 @@
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { api } from './api';
+import type { OverlayData, OverlayItemKey, OverlaySettings } from './types';
+import { formatBytes, formatRate, formatWatts, formatWh } from './format';
+import './overlay.css';
+
+const ITEM_LABEL: Record<OverlayItemKey, string> = {
+  cpu: 'CPU',
+  mem: '内存',
+  gpu: 'GPU',
+  power: '功耗',
+  traffic: '流量',
+  todayTraffic: '今日流量',
+  todayPower: '今日功耗',
+};
+
+function isLightColor(hex: string): boolean {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return false;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.62;
+}
+
+function valueOf(key: OverlayItemKey, d: OverlayData | null): React.ReactNode {
+  if (!d) return '—';
+  switch (key) {
+    case 'cpu':
+      return d.cpu === null || d.cpu === undefined ? '—' : `${d.cpu.toFixed(1)}%`;
+    case 'mem':
+      if (d.memPercent === null || d.memPercent === undefined) return '—';
+      return d.memUsedGb !== null && d.memTotalGb !== null
+        ? `${d.memPercent.toFixed(0)}% · ${d.memUsedGb.toFixed(1)}/${d.memTotalGb.toFixed(1)}GB`
+        : `${d.memPercent.toFixed(0)}%`;
+    case 'gpu':
+      return d.gpu === null || d.gpu === undefined ? '—' : `${d.gpu.toFixed(0)}%`;
+    case 'power':
+      return formatWatts(d.powerWatts);
+    case 'traffic':
+      return `↓${formatRate(d.downRate)} ↑${formatRate(d.upRate)}`;
+    case 'todayTraffic':
+      return formatBytes(d.todayTraffic);
+    case 'todayPower':
+      return d.todayPowerWh === null ? '—' : formatWh(d.todayPowerWh);
+  }
+}
+
+function Overlay() {
+  const [config, setConfig] = React.useState<OverlaySettings | null>(null);
+  const [data, setData] = React.useState<OverlayData | null>(null);
+
+  React.useEffect(() => {
+    let alive = true;
+    api
+      .getOverlayState()
+      .then((s) => {
+        if (!alive) return;
+        setConfig(s.config);
+        setData(s.data);
+      })
+      .catch(() => undefined);
+    const offData = api.onOverlayData((d) => setData(d));
+    const offConfig = api.onOverlayConfig((c) => setConfig(c));
+    return () => {
+      alive = false;
+      offData();
+      offConfig();
+    };
+  }, []);
+
+  if (!config) return null;
+  const light = isLightColor(config.color);
+  const cls = [
+    'ov-root',
+    `ov-${config.style}`,
+    config.mode === 'taskbar' ? 'ov-taskbar' : 'ov-float',
+    light ? 'ov-light' : 'ov-dark',
+  ].join(' ');
+  return (
+    <div className={cls} style={{ ['--ov-color' as string]: config.color }}>
+      <div className="ov-inner">
+        {config.items.length === 0 ? (
+          <span className="ov-empty">请在设置中选择显示内容</span>
+        ) : (
+          config.items.map((key) => (
+            <span className="ov-chip" key={key}>
+              <span className="ov-label">{ITEM_LABEL[key]}</span>
+              <span className="ov-value">{valueOf(key, data)}</span>
+            </span>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
+createRoot(document.getElementById('root')!).render(<Overlay />);

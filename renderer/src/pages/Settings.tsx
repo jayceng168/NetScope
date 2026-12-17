@@ -6,6 +6,7 @@ import {
   Gauge,
   HardDrive,
   Info,
+  Monitor,
   Power,
   RotateCcw,
   Save,
@@ -16,8 +17,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
-import type { AppMeta, CaptureSummary, Settings, StorageData } from '../types';
-import { ConfirmDialog, Notice, SectionCard, Spinner, StatusDot, Toggle } from '../components';
+import type { AppMeta, CaptureSummary, OverlayItemKey, OverlaySettings, Settings, StorageData } from '../types';
+import { ConfirmDialog, Notice, SectionCard, Segmented, Spinner, StatusDot, Toggle } from '../components';
 import {
   formatBytes,
   formatDateTime,
@@ -42,6 +43,23 @@ const TDP_OPTIONS = [65, 88, 105, 125];
 const RETENTION_MAX = 36500;
 const RETENTION_SLIDER_MAX = 365;
 const RETENTION_PRESETS = [7, 30, 90, 180, 365];
+const OVERLAY_COLOR_PRESETS = [
+  { color: '#38bdf8', name: '天蓝' },
+  { color: '#22c55e', name: '翠绿' },
+  { color: '#f59e0b', name: '琥珀' },
+  { color: '#ef4444', name: '赤红' },
+  { color: '#a855f7', name: '紫罗兰' },
+  { color: '#e2e8f0', name: '象牙白' },
+];
+const OVERLAY_ITEMS: { key: OverlayItemKey; label: string }[] = [
+  { key: 'cpu', label: 'CPU 占用' },
+  { key: 'mem', label: '内存占用' },
+  { key: 'gpu', label: 'GPU 占用' },
+  { key: 'power', label: '实时功耗' },
+  { key: 'traffic', label: '实时流量' },
+  { key: 'todayTraffic', label: '今日总流量' },
+  { key: 'todayPower', label: '今日总功耗' },
+];
 
 function parseRetentionDays(text: string): number | null {
   if (!/^\d+$/.test(text.trim())) return null;
@@ -149,6 +167,23 @@ function SettingsPage({ settings, meta, capture, onSettingsChanged, onDataCleare
     } finally {
       setSavingToggle(null);
     }
+  };
+
+  const updateOverlay = async (patch: Partial<OverlaySettings>) => {
+    setSavingToggle('overlay');
+    try {
+      const next = await api.updateSettings({ overlay: { ...settings.overlay, ...patch } });
+      onSettingsChanged(next);
+    } catch (e) {
+      toast(`保存失败：${e instanceof Error ? e.message : String(e)}`, 'err');
+    } finally {
+      setSavingToggle(null);
+    }
+  };
+
+  const toggleOverlayItem = (key: OverlayItemKey) => {
+    const has = settings.overlay.items.includes(key);
+    void updateOverlay({ items: has ? settings.overlay.items.filter((x) => x !== key) : [...settings.overlay.items, key] });
   };
 
   const quitApp = async () => {
@@ -441,6 +476,124 @@ function SettingsPage({ settings, meta, capture, onSettingsChanged, onDataCleare
               <Power size={14} />{' '}
               {settings.silentMode ? '退出 NetScope（关闭前台，后台继续记录）' : '退出 NetScope（停止后台采集）'}
             </button>
+          </div>
+        </div>
+      </SectionCard>
+
+      <SectionCard
+        title={
+          <span className="title-with-icon">
+            <Monitor size={17} /> 桌面悬浮窗
+          </span>
+        }
+        subtitle="在桌面或任务栏上显示实时状态的小窗口；所有选项保存后立即生效。"
+        extra={<span className="pill pill-plain">{settings.overlay.enabled ? '已开启' : '已关闭'}</span>}
+      >
+        <div className="setting-rows">
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">启用桌面悬浮窗</div>
+              <div className="setting-row-desc">开启后在屏幕上显示无边框的悬浮窗，实时显示 CPU、内存、GPU、功耗和流量。</div>
+            </div>
+            <Toggle
+              checked={settings.overlay.enabled}
+              disabled={savingToggle === 'overlay'}
+              onChange={(v) => void updateOverlay({ enabled: v })}
+            />
+          </div>
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">显示模式</div>
+              <div className="setting-row-desc">「桌面悬浮」可拖动到任意位置；「任务栏内」固定贴在主屏幕任务栏上。</div>
+            </div>
+            <Segmented
+              value={settings.overlay.mode}
+              options={[
+                { value: 'float', label: '桌面悬浮' },
+                { value: 'taskbar', label: '任务栏内' },
+              ]}
+              onChange={(v) => void updateOverlay({ mode: v })}
+              size="sm"
+            />
+          </div>
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">显示内容</div>
+              <div className="setting-row-desc">选择悬浮窗上显示的指标。</div>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px 18px' }}>
+              {OVERLAY_ITEMS.map((item) => (
+                <label key={item.key} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                  <input type="checkbox" checked={settings.overlay.items.includes(item.key)} onChange={() => toggleOverlayItem(item.key)} />
+                  {item.label}
+                </label>
+              ))}
+            </div>
+          </div>
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">位置与锁定</div>
+              <div className="setting-row-desc">
+                桌面悬浮模式下，直接拖动悬浮窗即可调整位置（自动记住）。锁定位置后将不能再拖动。
+                {settings.overlay.mode === 'float' && (
+                  <span>
+                    {' '}
+                    当前：{settings.overlay.x === null || settings.overlay.y === null ? '默认位置' : `x=${settings.overlay.x}, y=${settings.overlay.y}`}
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="setting-row-actions">
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => void updateOverlay({ x: null, y: null })}>
+                恢复默认位置
+              </button>
+              <span>锁定位置</span>
+              <Toggle checked={settings.overlay.locked} onChange={(v) => void updateOverlay({ locked: v })} />
+            </div>
+          </div>
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">样式</div>
+              <div className="setting-row-desc">悬浮窗的底色与描边外观。</div>
+            </div>
+            <Segmented
+              value={settings.overlay.style}
+              options={[
+                { value: 'glass', label: '玻璃' },
+                { value: 'solid', label: '纯色' },
+                { value: 'outline', label: '描边' },
+              ]}
+              onChange={(v) => void updateOverlay({ style: v })}
+              size="sm"
+            />
+          </div>
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">颜色</div>
+              <div className="setting-row-desc">预设 6 种颜色，也可以使用自定义颜色。</div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {OVERLAY_COLOR_PRESETS.map((c) => (
+                <button
+                  key={c.color}
+                  type="button"
+                  title={c.name}
+                  aria-label={c.name}
+                  onClick={() => void updateOverlay({ color: c.color })}
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: '50%',
+                    background: c.color,
+                    border: settings.overlay.color === c.color ? '2px solid #1d4ed8' : '1px solid rgba(128,128,128,.45)',
+                  }}
+                />
+              ))}
+              <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+                自定义
+                <input type="color" value={settings.overlay.color} onChange={(e) => void updateOverlay({ color: e.target.value })} />
+              </label>
+            </div>
           </div>
         </div>
       </SectionCard>

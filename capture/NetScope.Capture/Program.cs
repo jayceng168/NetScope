@@ -6,7 +6,7 @@ namespace NetScope.Capture;
 
 internal static class Program
 {
-    private const string Version = "1.0.2";
+    private const string Version = "1.1.0";
     private static string? _logPath;
     private static readonly object LogLock = new();
 

@@ -13,6 +13,12 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'chrome130',
     chunkSizeWarningLimit: 1500,
+    rollupOptions: {
+      input: {
+        main: resolve(root, 'renderer/index.html'),
+        overlay: resolve(root, 'renderer/overlay.html'),
+      },
+    },
   },
   server: {
     port: 5199,

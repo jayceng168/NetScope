@@ -20,6 +20,8 @@ const api = {
   getRisk: (query: unknown) => ipcRenderer.invoke('data:risk', query),
   getTrafficLimits: () => ipcRenderer.invoke('limits:get'),
   saveTrafficLimits: (rules: unknown) => ipcRenderer.invoke('limits:save', rules),
+  getOverlayState: () => ipcRenderer.invoke('overlay:getState'),
+  updateOverlay: (patch: unknown) => ipcRenderer.invoke('overlay:update', patch),
   getLive: () => ipcRenderer.invoke('data:live'),
   getStorage: () => ipcRenderer.invoke('data:storage'),
   getIcons: (paths: string[]) => ipcRenderer.invoke('data:icons', paths),
@@ -33,6 +35,21 @@ const api = {
     const listener = (_e: unknown, value: boolean) => cb(value);
     ipcRenderer.on('win:maximized', listener);
     return () => ipcRenderer.removeListener('win:maximized', listener);
+  },
+  onOverlayData: (cb: (data: unknown) => void) => {
+    const listener = (_e: unknown, value: unknown) => cb(value);
+    ipcRenderer.on('overlay:data', listener);
+    return () => ipcRenderer.removeListener('overlay:data', listener);
+  },
+  onOverlayConfig: (cb: (config: unknown) => void) => {
+    const listener = (_e: unknown, value: unknown) => cb(value);
+    ipcRenderer.on('overlay:config', listener);
+    return () => ipcRenderer.removeListener('overlay:config', listener);
+  },
+  onSettingsChanged: (cb: (settings: unknown) => void) => {
+    const listener = (_e: unknown, value: unknown) => cb(value);
+    ipcRenderer.on('app:settings-changed', listener);
+    return () => ipcRenderer.removeListener('app:settings-changed', listener);
   },
 };
 

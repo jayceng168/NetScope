@@ -278,6 +278,42 @@ export interface StorageStats {
   file: string;
 }
 
+export type OverlayMode = 'float' | 'taskbar';
+export type OverlayStyle = 'glass' | 'solid' | 'outline';
+export type OverlayItemKey = 'cpu' | 'mem' | 'gpu' | 'power' | 'traffic' | 'todayTraffic' | 'todayPower';
+
+export interface OverlaySettings {
+  enabled: boolean;
+  mode: OverlayMode;
+  x: number | null;
+  y: number | null;
+  locked: boolean;
+  items: OverlayItemKey[];
+  color: string;
+  style: OverlayStyle;
+}
+
+export interface OverlayData {
+  now: number;
+  cpu: number | null;
+  memPercent: number | null;
+  memUsedGb: number | null;
+  memTotalGb: number | null;
+  gpu: number | null;
+  powerWatts: number | null;
+  upRate: number;
+  downRate: number;
+  todayTraffic: number;
+  todayTrafficUp: number;
+  todayTrafficDown: number;
+  todayPowerWh: number | null;
+}
+
+export interface OverlayState {
+  config: OverlaySettings;
+  data: OverlayData;
+}
+
 export interface Settings {
   retentionDays: number;
   closeToTray: boolean;
@@ -286,6 +322,7 @@ export interface Settings {
   cpuTdp: number | null;
   readSystemRecords: boolean;
   silentMode: boolean;
+  overlay: OverlaySettings;
 }
 
 export interface PeriodStats {

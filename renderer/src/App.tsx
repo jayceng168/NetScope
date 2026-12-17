@@ -244,6 +244,18 @@ export default function App() {
     setSettings(next);
   }, []);
 
+  React.useEffect(() => {
+    let off: (() => void) | undefined;
+    try {
+      off = api.onSettingsChanged((next) => handleSettingsChanged(next));
+    } catch {
+      /* ignore */
+    }
+    return () => {
+      if (off) off();
+    };
+  }, [handleSettingsChanged]);
+
   const handleDataCleared = React.useCallback(() => {
     setTrafficQuery({ preset: 'today' });
     setPowerQuery({ preset: 'today' });

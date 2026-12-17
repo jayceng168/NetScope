@@ -4,6 +4,9 @@ import type {
   ClashStatus,
   HardwareSummary,
   LiveData,
+  OverlayData,
+  OverlaySettings,
+  OverlayState,
   Overview,
   PeriodStats,
   PowerSummary,
@@ -51,6 +54,8 @@ export interface VergeApi {
   getRisk(query: RangeQuery): Promise<RiskResponse>;
   getTrafficLimits(): Promise<TrafficLimitState>;
   saveTrafficLimits(rules: TrafficLimitRule[]): Promise<TrafficLimitState>;
+  getOverlayState(): Promise<OverlayState>;
+  updateOverlay(patch: Partial<OverlaySettings>): Promise<OverlaySettings>;
   quitApp(): Promise<void>;
   getIcons(paths: string[]): Promise<Record<string, string | null>>;
   refreshClash(): Promise<ClashStatus>;
@@ -59,6 +64,9 @@ export interface VergeApi {
   closeWindow(): void;
   isMaximized(): Promise<boolean>;
   onMaximizedChange(cb: (maximized: boolean) => void): () => void;
+  onOverlayData(cb: (data: OverlayData) => void): () => void;
+  onOverlayConfig(cb: (config: OverlaySettings) => void): () => void;
+  onSettingsChanged(cb: (settings: Settings) => void): () => void;
 }
 
 declare global {
@@ -96,6 +104,14 @@ export const api: VergeApi = {
   saveTrafficLimits: (rules: TrafficLimitRule[]): Promise<TrafficLimitState> => {
     if (typeof ns.saveTrafficLimits === 'function') return ns.saveTrafficLimits(rules);
     return Promise.reject(new Error('当前版本主进程尚未提供 saveTrafficLimits 接口'));
+  },
+  getOverlayState: (): Promise<OverlayState> => {
+    if (typeof ns.getOverlayState === 'function') return ns.getOverlayState();
+    return Promise.reject(new Error('当前版本主进程尚未提供 getOverlayState 接口'));
+  },
+  updateOverlay: (patch: Partial<OverlaySettings>): Promise<OverlaySettings> => {
+    if (typeof ns.updateOverlay === 'function') return ns.updateOverlay(patch);
+    return Promise.reject(new Error('当前版本主进程尚未提供 updateOverlay 接口'));
   },
   quitApp: (): Promise<void> => {
     if (typeof ns.quitApp === 'function') return ns.quitApp();
