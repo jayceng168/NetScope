@@ -578,7 +578,7 @@ export default function OverviewPage({ overview, realtime, icons, ensureIcons, o
                   <span className="resource-item-val">{usagePct(cpuUsage)}</span>
                 </div>
                 <span className="resource-bar"><i style={{ width: `${usageWidth(cpuUsage)}%` }} /></span>
-                <span className="resource-sub">{live?.cpu?.cores ? `${live.cpu.cores} 核` : '实时占用'}</span>
+                <span className="resource-sub">{live?.cpu?.cores ? `${live.cpu.cores} 逻辑处理器` : '实时占用'}</span>
               </div>
               <div className="resource-item">
                 <div className="resource-item-head">
@@ -606,7 +606,19 @@ export default function OverviewPage({ overview, realtime, icons, ensureIcons, o
         </SectionCard>
       </div>
 
-      <div className="tiles-row tiles-row-5">
+      <div className="tiles-row tiles-row-6">
+        <StatTile
+          label="今日总流量"
+          value={formatBytes(traffic?.total ?? 0)}
+          sub={
+            <span className="stat-sub-lines">
+              <span>下载 {formatBytes(traffic?.totalDown ?? 0)}</span>
+              <span>上传 {formatBytes(traffic?.totalUp ?? 0)}</span>
+            </span>
+          }
+          icon={<Activity size={16} />}
+          tone="accent"
+        />
         <StatTile
           label="今日下载"
           value={formatBytes(traffic?.totalDown ?? 0)}

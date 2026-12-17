@@ -13,7 +13,7 @@
 - **周期统计**：按任意天数查看总流量、总功耗、日均流量与日均功耗。
 - **风险操作记录**：记录本机所有程序的风险操作（可疑命令行、开机自启项、系统服务变更），可按级别/类别筛选。
 - **实时监控**：采集服务状态、ETW 捕获统计、硬件传感器状态、网络出口与实时应用速率。
-- **概览运行状态**：运行状态卡实时显示 CPU、GPU、内存占用比例（百分比 + 进度条），内存同时显示已用 / 总量。
+- **概览运行状态**：运行状态卡实时显示 CPU、GPU、内存占用比例（百分比 + 进度条，约每秒刷新），CPU 用 GetSystemTimes、内存用 GlobalMemoryStatusEx 与任务管理器同口径，内存同时显示已用 / 总量；概览另显示「今日总流量」卡片。
 - **数据管理**：数据目录可更改并一键恢复默认；可清空历史数据、重启采集服务。
 - **其他**：系统托盘、开机自启动、静默后台运行、浅色 / 深色主题。
 
@@ -21,12 +21,12 @@
 
 从 GitHub Releases 下载安装包：
 
-https://github.com/jayceng168/NetScope/releases/tag/v1.0.1
+https://github.com/jayceng168/NetScope/releases/tag/v1.0.2
 
 或直接运行本地构建输出：
 
 ```
-release\NetScope-1.0.1-setup.exe
+release\NetScope-1.0.2-setup.exe
 ```
 
 安装程序为每用户安装，可选择安装目录，并创建桌面与开始菜单快捷方式。采集服务需要管理员权限，启动时如弹出 UAC 请选择「是」。
@@ -39,7 +39,7 @@ npm run build
 npx electron .
 ```
 
-重新编译采集服务：`npm run capture:build`。打包：`npm run dist`（输出 `release\NetScope-1.0.1-setup.exe`）。
+重新编译采集服务：`npm run capture:build`。打包：`npm run dist`（输出 `release\NetScope-1.0.2-setup.exe`）。
 
 ## 数据存储
 
@@ -79,4 +79,4 @@ A：不是。传感器能读到的组件标注为「实测」，其余为「估�
 
 MIT License。
 
-验证记录：`docs/VERIFICATION-V1.0.1.md`
+验证记录：`docs/VERIFICATION-V1.0.2.md`

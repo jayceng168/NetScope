@@ -2754,6 +2754,10 @@ input[type='date'] {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
+.tiles-row-6 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .stat-sub-lines {
   display: flex;
   flex-direction: column;
@@ -3736,7 +3740,8 @@ input[type='date'] {
 
 @media (max-width: 1120px) {
   .tiles-row,
-  .tiles-row-5 {
+  .tiles-row-5,
+  .tiles-row-6 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .two-col {

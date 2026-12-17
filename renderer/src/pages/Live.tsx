@@ -660,7 +660,7 @@ function LivePage({ liveData, icons, ensureIcons, onRestartCapture, restarting, 
             <div className="kv-row">
               <span>CPU 核心 / 占用</span>
               <span className="kv-val">
-                {live?.cpu.cores ?? '—'} 核 · 当前占用 {live?.cpu.totalPercent?.toFixed(1) ?? '0.0'}%
+                {live?.cpu.cores ?? '—'} 逻辑处理器 · 当前占用 {live?.cpu.totalPercent?.toFixed(1) ?? '0.0'}%
               </span>
             </div>
           </div>

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Session;
 
@@ -731,6 +732,18 @@ public sealed class EtwCapture : IDisposable
 /// </summary>
 public sealed class CpuSampler : IDisposable
 {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileTime
+    {
+        public uint Low;
+        public uint High;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetSystemTimes(out FileTime idleTime, out FileTime kernelTime, out FileTime userTime);
+
+    private static ulong FileTimeValue(FileTime ft) => ((ulong)ft.High << 32) | ft.Low;
+
     private readonly ProcessCache _processes;
     private readonly object _lock = new();
     private readonly Dictionary<int, double> _lastMs = new();
@@ -740,6 +753,10 @@ public sealed class CpuSampler : IDisposable
     private Timer? _timer;
     private Dictionary<string, double> _perApp = new();
     private double _totalPercent;
+    private ulong _lastIdle;
+    private ulong _lastKernel;
+    private ulong _lastUser;
+    private bool _hasSystemTimes;
     public int Cores { get; } = Environment.ProcessorCount;
 
     public CpuSampler(ProcessCache processes)
@@ -764,6 +781,29 @@ public sealed class CpuSampler : IDisposable
                 return;
             var elapsed = Math.Max(1, nowMs - _lastSampleMs);
             _lastSampleMs = nowMs;
+            // 整机 CPU 占有率与任务管理器同源：用 GetSystemTimes 的 idle/kernel/user
+            // 总时间差计算，避免逐进程 TotalProcessorTime 汇总在采样窗口上的偏差。
+            double systemTotal = -1;
+            try
+            {
+                if (GetSystemTimes(out var idle, out var kernel, out var user))
+                {
+                    var idleNow = FileTimeValue(idle);
+                    var kernelNow = FileTimeValue(kernel);
+                    var userNow = FileTimeValue(user);
+                    if (_hasSystemTimes && idleNow >= _lastIdle && kernelNow >= _lastKernel && userNow >= _lastUser)
+                    {
+                        var totalDelta = (kernelNow - _lastKernel) + (userNow - _lastUser);
+                        if (totalDelta > 0)
+                            systemTotal = Math.Clamp(100.0 * (1.0 - (double)(idleNow - _lastIdle) / totalDelta), 0, 100);
+                    }
+                    _lastIdle = idleNow;
+                    _lastKernel = kernelNow;
+                    _lastUser = userNow;
+                    _hasSystemTimes = true;
+                }
+            }
+            catch { /* fall back to the process sum below */ }
             var perApp = new Dictionary<string, double>();
             double total = 0;
             var seen = new HashSet<int>();
@@ -805,7 +845,7 @@ public sealed class CpuSampler : IDisposable
             lock (_lock)
             {
                 _perApp = perApp;
-                _totalPercent = total;
+                _totalPercent = systemTotal >= 0 ? systemTotal : total;
             }
         }
         catch { /* keep sampling */ }

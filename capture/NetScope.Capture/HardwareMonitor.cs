@@ -19,15 +19,15 @@ public sealed record HardwareBucketRow(long Minute, string Component, double Wat
 /// </summary>
 public sealed class HardwareMonitor : IDisposable
 {
-    // 硬件传感器轮询放慢到 3s：分钟桶平均值足够，CPU 占用明显更低。
-    private const double SampleIntervalMs = 3000;
+    // 有实时页面时按 1s 刷新（与任务管理器刷新节奏一致）；静默空闲时用 8s。
+    private const double SampleIntervalMs = 1000;
     private const double LhmMinValidWatts = 0.5;
     private const double OtherWatts = 15.0;
     private const double StorageWattsPerDisk = 2.0;
     private const double MemoryBaseWatts = 2.5;
     private const double MemoryWattsPerGb = 0.35;
     private const int RetentionDays = 31;
-    private const long NvidiaSmiMinIntervalMs = 5000;
+    private const long NvidiaSmiMinIntervalMs = 2000;
 
     // Test hook: force the degraded (no LHM) path without touching production behavior.
     internal static bool DisableLhmForTest { get; set; }
@@ -314,9 +314,10 @@ public sealed class HardwareMonitor : IDisposable
 
         // ---------- Memory ----------
         var memStat = GetMemoryStatus();
-        double? usedGb = lhm?.MemoryUsedGb ?? memStat.UsedGb;
-        double? totalGb = lhm?.MemoryTotalGb ?? memStat.TotalGb;
-        double? memUsage = lhm?.MemoryUsagePercent ?? memStat.UsagePercent;
+        // 内存占用与任务管理器同口径：GlobalMemoryStatusEx 的 dwMemoryLoad（含 Windows 占用）。
+        double? usedGb = memStat.UsedGb ?? lhm?.MemoryUsedGb;
+        double? totalGb = memStat.TotalGb ?? lhm?.MemoryTotalGb;
+        double? memUsage = memStat.UsagePercent ?? lhm?.MemoryUsagePercent;
         ComponentSample memComp;
         if (lhm?.MemoryPowerW is double mp && mp > LhmMinValidWatts)
         {
