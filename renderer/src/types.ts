@@ -291,6 +291,12 @@ export interface OverlaySettings {
   items: OverlayItemKey[];
   color: string;
   style: OverlayStyle;
+  bgColor: string;
+  bgOpacity: number;
+  itemColors: Partial<Record<OverlayItemKey, string>>;
+  fontSize: number;
+  width: number | null;
+  height: number | null;
 }
 
 export interface OverlayData {
@@ -591,4 +597,4 @@ export interface TrafficLimitState {
   enforcement: string;
 }
 
-export type PageId = 'overview' | 'traffic' | 'power' | 'risk' | 'live' | 'settings';
+export type PageId = 'overview' | 'traffic' | 'power' | 'risk' | 'live' | 'overlay' | 'settings';

@@ -25,6 +25,13 @@ function isLightColor(hex: string): boolean {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.62;
 }
 
+function hexToRgba(hex: string, alpha: number): string {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return `rgba(15, 23, 42, ${alpha})`;
+  const n = parseInt(m[1], 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
 function valueOf(key: OverlayItemKey, d: OverlayData | null): React.ReactNode {
   if (!d) return '—';
   switch (key) {
@@ -72,7 +79,7 @@ function Overlay() {
   }, []);
 
   if (!config) return null;
-  const light = isLightColor(config.color);
+  const light = isLightColor(config.bgColor || config.color);
   const cls = [
     'ov-root',
     `ov-${config.style}`,
@@ -80,13 +87,24 @@ function Overlay() {
     light ? 'ov-light' : 'ov-dark',
   ].join(' ');
   return (
-    <div className={cls} style={{ ['--ov-color' as string]: config.color }}>
+    <div
+      className={cls}
+      style={{
+        ['--ov-color' as string]: config.color,
+        ['--ov-bg' as string]: hexToRgba(config.bgColor || '#0f172a', (config.bgOpacity ?? 86) / 100),
+        ['--ov-font-size' as string]: `${config.fontSize ?? 13}px`,
+      }}
+    >
       <div className="ov-inner">
         {config.items.length === 0 ? (
           <span className="ov-empty">请在设置中选择显示内容</span>
         ) : (
           config.items.map((key) => (
-            <span className="ov-chip" key={key}>
+            <span
+              className="ov-chip"
+              key={key}
+              style={config.itemColors?.[key] ? { color: config.itemColors[key] } : undefined}
+            >
               <span className="ov-label">{ITEM_LABEL[key]}</span>
               <span className="ov-value">{valueOf(key, data)}</span>
             </span>

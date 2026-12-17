@@ -20,6 +20,12 @@ export interface OverlaySettings {
   items: OverlayItemKey[];
   color: string;
   style: OverlayStyle;
+  bgColor: string;
+  bgOpacity: number;
+  itemColors: Partial<Record<OverlayItemKey, string>>;
+  fontSize: number;
+  width: number | null;
+  height: number | null;
 }
 
 interface Settings {
@@ -47,6 +53,12 @@ const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
   items: ['cpu', 'mem', 'gpu', 'power', 'traffic', 'todayTraffic', 'todayPower'],
   color: '#38bdf8',
   style: 'glass',
+  bgColor: '#0f172a',
+  bgOpacity: 86,
+  itemColors: {},
+  fontSize: 13,
+  width: null,
+  height: null,
 };
 
 const DEFAULT_SETTINGS: Settings = {
@@ -178,6 +190,20 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
   const y = typeof o.y === 'number' && Number.isFinite(o.y) ? Math.round(o.y) : null;
   const color = typeof o.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.color) ? o.color : DEFAULT_OVERLAY_SETTINGS.color;
   const style: OverlayStyle = o.style === 'solid' || o.style === 'outline' ? o.style : 'glass';
+  const bgColor = typeof o.bgColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.bgColor) ? o.bgColor : DEFAULT_OVERLAY_SETTINGS.bgColor;
+  const bgOpacity =
+    typeof o.bgOpacity === 'number' && Number.isFinite(o.bgOpacity) ? Math.max(0, Math.min(100, Math.round(o.bgOpacity))) : 86;
+  const itemColors: Partial<Record<OverlayItemKey, string>> = {};
+  if (o.itemColors && typeof o.itemColors === 'object') {
+    for (const k of OVERLAY_ITEM_KEYS) {
+      const c = (o.itemColors as Partial<Record<OverlayItemKey, string>>)[k];
+      if (typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c)) itemColors[k] = c;
+    }
+  }
+  const fontSize =
+    typeof o.fontSize === 'number' && Number.isFinite(o.fontSize) ? Math.max(8, Math.min(30, Math.round(o.fontSize))) : 13;
+  const width = typeof o.width === 'number' && Number.isFinite(o.width) ? Math.max(240, Math.min(1200, Math.round(o.width))) : null;
+  const height = typeof o.height === 'number' && Number.isFinite(o.height) ? Math.max(20, Math.min(200, Math.round(o.height))) : null;
   return {
     enabled: Boolean(o.enabled),
     mode: o.mode === 'taskbar' ? 'taskbar' : 'float',
@@ -187,6 +213,12 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
     items,
     color,
     style,
+    bgColor,
+    bgOpacity,
+    itemColors,
+    fontSize,
+    width,
+    height,
   };
 }
 
@@ -337,8 +369,8 @@ interface OverlayRect {
 
 function overlayWindowSize(): { width: number; height: number } {
   const n = settings.overlay.items.length;
-  const width = Math.max(300, Math.min(920, 120 + n * 104));
-  const height = settings.overlay.mode === 'taskbar' ? 34 : 62;
+  const width = settings.overlay.width ?? Math.max(300, Math.min(920, 120 + n * 104));
+  const height = settings.overlay.height ?? (settings.overlay.mode === 'taskbar' ? 34 : 62);
   return { width, height };
 }
 

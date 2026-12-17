@@ -18,19 +18,19 @@ body { background: transparent; overflow: hidden; }
   overflow: hidden;
   color: #fff;
   border: 1px solid transparent;
+  background: var(--ov-bg, rgba(15, 23, 42, .86));
 }
 
 .ov-float { border-radius: 14px; box-shadow: 0 4px 18px rgba(0, 0, 0, .22); }
 .ov-taskbar { border-radius: 5px; }
 
 .ov-glass {
-  background: color-mix(in srgb, var(--ov-color) 22%, rgba(15, 23, 42, .86));
   border-color: color-mix(in srgb, var(--ov-color) 55%, transparent);
   backdrop-filter: blur(14px);
 }
-.ov-solid { background: var(--ov-color); }
-.ov-outline { background: rgba(15, 23, 42, .84); border-color: var(--ov-color); }
-.ov-light.ov-solid { color: #0f172a; }
+.ov-solid { border-color: transparent; }
+.ov-outline { border-color: var(--ov-color); }
+.ov-light { color: #0f172a; }
 
 .ov-inner {
   display: flex;
@@ -42,8 +42,8 @@ body { background: transparent; overflow: hidden; }
 }
 .ov-taskbar .ov-inner { gap: 10px; }
 .ov-chip { display: inline-flex; align-items: baseline; gap: 5px; line-height: 1.1; }
-.ov-label { font-size: 10px; opacity: .68; letter-spacing: .02em; }
-.ov-value { font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
-.ov-taskbar .ov-label { font-size: 9px; }
-.ov-taskbar .ov-value { font-size: 11px; }
+.ov-label { font-size: calc(var(--ov-font-size, 13px) - 3px); opacity: .68; letter-spacing: .02em; }
+.ov-value { font-size: var(--ov-font-size, 13px); font-weight: 650; font-variant-numeric: tabular-nums; }
+.ov-taskbar .ov-label { font-size: calc(var(--ov-font-size, 13px) - 4px); }
+.ov-taskbar .ov-value { font-size: calc(var(--ov-font-size, 13px) - 2px); }
 .ov-empty { font-size: 12px; opacity: .75; }

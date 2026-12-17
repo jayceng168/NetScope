@@ -5,6 +5,7 @@ import {
   BatteryCharging,
   LayoutDashboard,
   Minus,
+  Monitor,
   Moon,
   Settings as SettingsIcon,
   ShieldAlert,
@@ -20,6 +21,7 @@ import TrafficPage from './pages/Traffic';
 import PowerPage from './pages/Power';
 import RiskPage from './pages/Risk';
 import LivePage from './pages/Live';
+import OverlayPage from './pages/OverlayPage';
 import SettingsPage from './pages/Settings';
 
 type Theme = 'light' | 'dark';
@@ -37,6 +39,7 @@ const NAV: { id: PageId; label: string; icon: React.ReactNode }[] = [
   { id: 'power', label: '功耗记录', icon: <BatteryCharging size={18} /> },
   { id: 'risk', label: '风险记录', icon: <ShieldAlert size={18} /> },
   { id: 'live', label: '实时监控', icon: <Activity size={18} /> },
+  { id: 'overlay', label: '悬浮窗', icon: <Monitor size={18} /> },
   { id: 'settings', label: '设置', icon: <SettingsIcon size={18} /> },
 ];
 
@@ -46,6 +49,7 @@ const PAGE_META: Record<PageId, { title: string; subtitle: string }> = {
   power: { title: '功耗记录', subtitle: '硬件与整机功耗（传感器 + 模型估算）与软件功耗（SRUM 应用估算）' },
   risk: { title: '风险记录', subtitle: '所有程序的风险操作记录 · 可疑进程行为 · 开机自启项 · 系统服务变化' },
   live: { title: '实时监控', subtitle: '网络出口、硬件传感器、采集引擎与实时应用速率' },
+  overlay: { title: '悬浮窗', subtitle: '桌面 / 任务栏实时状态悬浮窗 · 外观与显示项自定义' },
   settings: { title: '设置', subtitle: '数据保留、统计口径与启动行为' },
 };
 
@@ -503,6 +507,9 @@ export default function App() {
                 restarting={restarting}
                 toast={toast}
               />
+            )}
+            {page === 'overlay' && (
+              <OverlayPage settings={settings} onSettingsChanged={handleSettingsChanged} toast={toast} />
             )}
             {page === 'settings' && (
               <SettingsPage
