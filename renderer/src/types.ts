@@ -280,7 +280,17 @@ export interface StorageStats {
 
 export type OverlayMode = 'float' | 'taskbar';
 export type OverlayStyle = 'glass' | 'solid' | 'outline';
+export type OverlayDisplayStyle = 'inline' | 'block' | 'stack';
 export type OverlayItemKey = 'cpu' | 'mem' | 'gpu' | 'power' | 'traffic' | 'todayTraffic' | 'todayPower';
+
+export interface OverlayUsageColor {
+  enabled: boolean;
+  low: string;
+  mid: string;
+  high: string;
+  midThreshold: number;
+  highThreshold: number;
+}
 
 export interface OverlaySettings {
   enabled: boolean;
@@ -291,6 +301,8 @@ export interface OverlaySettings {
   items: OverlayItemKey[];
   color: string;
   style: OverlayStyle;
+  displayStyle: OverlayDisplayStyle;
+  usageColor: OverlayUsageColor;
   bgColor: string;
   bgOpacity: number;
   itemColors: Partial<Record<OverlayItemKey, string>>;

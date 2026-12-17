@@ -1,7 +1,7 @@
 import React from 'react';
 import { Monitor, Palette, Type } from 'lucide-react';
 import { api } from '../api';
-import type { OverlayItemKey, OverlaySettings, Settings } from '../types';
+import type { OverlayDisplayStyle, OverlayItemKey, OverlaySettings, OverlayUsageColor, Settings } from '../types';
 import { SectionCard, Segmented, Toggle } from '../components';
 
 interface Props {
@@ -27,6 +27,21 @@ const OVERLAY_ITEMS: { key: OverlayItemKey; label: string }[] = [
   { key: 'traffic', label: '实时流量' },
   { key: 'todayTraffic', label: '今日总流量' },
   { key: 'todayPower', label: '今日总功耗' },
+];
+
+const OVERLAY_DISPLAY_STYLES: { value: OverlayDisplayStyle; label: string }[] = [
+  { value: 'inline', label: '单行' },
+  { value: 'block', label: '分块' },
+  { value: 'stack', label: '双行' },
+];
+
+const USAGE_COLOR_PRESETS = [
+  { name: '经典', low: '#22c55e', mid: '#f59e0b', high: '#ef4444' },
+  { name: '蓝橙红', low: '#3b82f6', mid: '#f59e0b', high: '#ef4444' },
+  { name: '青蓝紫', low: '#06b6d4', mid: '#6366f1', high: '#d946ef' },
+  { name: '绿黄红', low: '#10b981', mid: '#eab308', high: '#dc2626' },
+  { name: '冷暖', low: '#38bdf8', mid: '#fbbf24', high: '#fb7185' },
+  { name: '冰火', low: '#67e8f9', mid: '#fde047', high: '#f97316' },
 ];
 
 export default function OverlayPage({ settings, onSettingsChanged, toast }: Props) {
@@ -59,6 +74,10 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
     const next = { ...colors };
     delete next[key];
     void updateOverlay({ itemColors: next });
+  };
+
+  const patchUsageColor = (patch: Partial<OverlayUsageColor>) => {
+    void updateOverlay({ usageColor: { ...overlay.usageColor, ...patch } });
   };
 
   const autoWidth = Math.max(300, Math.min(920, 120 + overlay.items.length * 104));
@@ -146,6 +165,18 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
                 { value: 'outline', label: '描边' },
               ]}
               onChange={(v) => void updateOverlay({ style: v })}
+              size="sm"
+            />
+          </div>
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">显示样式</div>
+              <div className="setting-row-desc">单行：标签与数值同一行；分块：每项独立小卡片；双行：标签在上、数值在下。</div>
+            </div>
+            <Segmented
+              value={overlay.displayStyle}
+              options={OVERLAY_DISPLAY_STYLES}
+              onChange={(v) => void updateOverlay({ displayStyle: v })}
               size="sm"
             />
           </div>
@@ -238,6 +269,71 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
                   </button>
                 </div>
               ))}
+            </div>
+          </div>
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">占用率变色</div>
+              <div className="setting-row-desc">
+                开启后，CPU / 内存 / GPU 的数值按占用率自动变色：低于中阈用低色，达到中阈用中色，达到高阈用高色（占用率变色优先于上面的单项颜色）。
+              </div>
+            </div>
+            <Toggle checked={overlay.usageColor.enabled} onChange={(v) => patchUsageColor({ enabled: v })} />
+          </div>
+          <div className="setting-row">
+            <div>
+              <div className="setting-row-title">占用率颜色与阈值</div>
+              <div className="setting-row-desc">可点预设一键套用，也可自定义三档颜色和阈值（百分比）。</div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {USAGE_COLOR_PRESETS.map((p) => (
+                  <button
+                    key={p.name}
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => patchUsageColor({ low: p.low, mid: p.mid, high: p.high })}
+                    title={`${p.name}：低 ${p.low} / 中 ${p.mid} / 高 ${p.high}`}
+                  >
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, flexWrap: 'wrap' }}>
+                <label>
+                  低 <input type="color" value={overlay.usageColor.low} onChange={(e) => patchUsageColor({ low: e.target.value })} />
+                </label>
+                <label>
+                  中 <input type="color" value={overlay.usageColor.mid} onChange={(e) => patchUsageColor({ mid: e.target.value })} />
+                </label>
+                <label>
+                  高 <input type="color" value={overlay.usageColor.high} onChange={(e) => patchUsageColor({ high: e.target.value })} />
+                </label>
+                <label>
+                  中阈
+                  <input
+                    type="number"
+                    min={1}
+                    max={99}
+                    value={overlay.usageColor.midThreshold}
+                    style={{ width: 52 }}
+                    onChange={(e) => patchUsageColor({ midThreshold: Number(e.target.value) })}
+                  />
+                  %
+                </label>
+                <label>
+                  高阈
+                  <input
+                    type="number"
+                    min={2}
+                    max={100}
+                    value={overlay.usageColor.highThreshold}
+                    style={{ width: 52 }}
+                    onChange={(e) => patchUsageColor({ highThreshold: Number(e.target.value) })}
+                  />
+                  %
+                </label>
+              </div>
             </div>
           </div>
           <div className="setting-row">

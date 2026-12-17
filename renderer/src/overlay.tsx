@@ -55,6 +55,24 @@ function valueOf(key: OverlayItemKey, d: OverlayData | null): React.ReactNode {
   }
 }
 
+function usagePercentOf(key: OverlayItemKey, d: OverlayData | null): number | null {
+  if (!d) return null;
+  if (key === 'cpu') return d.cpu;
+  if (key === 'mem') return d.memPercent;
+  if (key === 'gpu') return d.gpu;
+  return null;
+}
+
+function usageColorOf(key: OverlayItemKey, d: OverlayData | null, config: OverlaySettings): string | null {
+  const u = config.usageColor;
+  if (!u?.enabled) return null;
+  const pct = usagePercentOf(key, d);
+  if (pct === null || pct === undefined || !Number.isFinite(pct)) return null;
+  if (pct >= u.highThreshold) return u.high;
+  if (pct >= u.midThreshold) return u.mid;
+  return u.low;
+}
+
 function Overlay() {
   const [config, setConfig] = React.useState<OverlaySettings | null>(null);
   const [data, setData] = React.useState<OverlayData | null>(null);
@@ -83,6 +101,7 @@ function Overlay() {
   const cls = [
     'ov-root',
     `ov-${config.style}`,
+    `ov-${config.displayStyle || 'inline'}`,
     config.mode === 'taskbar' ? 'ov-taskbar' : 'ov-float',
     light ? 'ov-light' : 'ov-dark',
   ].join(' ');
@@ -99,16 +118,16 @@ function Overlay() {
         {config.items.length === 0 ? (
           <span className="ov-empty">请在设置中选择显示内容</span>
         ) : (
-          config.items.map((key) => (
-            <span
-              className="ov-chip"
-              key={key}
-              style={config.itemColors?.[key] ? { color: config.itemColors[key] } : undefined}
-            >
-              <span className="ov-label">{ITEM_LABEL[key]}</span>
-              <span className="ov-value">{valueOf(key, data)}</span>
-            </span>
-          ))
+          config.items.map((key) => {
+            const dynamicColor = usageColorOf(key, data, config);
+            const color = dynamicColor || config.itemColors?.[key];
+            return (
+              <span className="ov-chip" key={key} style={color ? { color } : undefined}>
+                <span className="ov-label">{ITEM_LABEL[key]}</span>
+                <span className="ov-value">{valueOf(key, data)}</span>
+              </span>
+            );
+          })
         )}
       </div>
     </div>

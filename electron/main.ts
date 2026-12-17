@@ -6,10 +6,21 @@ import { CaptureService } from './capture';
 import { ProxySoftwareClient } from './proxy';
 import { resolveAppMeta } from './names';
 import { TrafficLimitService } from './limits';
+import { embedOverlayInTaskbarBackground, detachOverlayFromTaskbarBackground } from './taskbar';
 
 export type OverlayMode = 'float' | 'taskbar';
 export type OverlayStyle = 'glass' | 'solid' | 'outline';
+export type OverlayDisplayStyle = 'inline' | 'block' | 'stack';
 export type OverlayItemKey = 'cpu' | 'mem' | 'gpu' | 'power' | 'traffic' | 'todayTraffic' | 'todayPower';
+
+export interface OverlayUsageColor {
+  enabled: boolean;
+  low: string;
+  mid: string;
+  high: string;
+  midThreshold: number;
+  highThreshold: number;
+}
 
 export interface OverlaySettings {
   enabled: boolean;
@@ -20,6 +31,8 @@ export interface OverlaySettings {
   items: OverlayItemKey[];
   color: string;
   style: OverlayStyle;
+  displayStyle: OverlayDisplayStyle;
+  usageColor: OverlayUsageColor;
   bgColor: string;
   bgOpacity: number;
   itemColors: Partial<Record<OverlayItemKey, string>>;
@@ -53,6 +66,8 @@ const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
   items: ['cpu', 'mem', 'gpu', 'power', 'traffic', 'todayTraffic', 'todayPower'],
   color: '#38bdf8',
   style: 'glass',
+  displayStyle: 'inline',
+  usageColor: { enabled: false, low: '#22c55e', mid: '#f59e0b', high: '#ef4444', midThreshold: 60, highThreshold: 85 },
   bgColor: '#0f172a',
   bgOpacity: 86,
   itemColors: {},
@@ -135,6 +150,7 @@ const iconCache = new Map<string, string | null>();
 let overlayWindow: BrowserWindow | null = null;
 let overlayTimer: NodeJS.Timeout | null = null;
 let overlayAdjusting = false;
+let overlayEmbedded = false;
 
 function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0 B';
@@ -190,6 +206,7 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
   const y = typeof o.y === 'number' && Number.isFinite(o.y) ? Math.round(o.y) : null;
   const color = typeof o.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.color) ? o.color : DEFAULT_OVERLAY_SETTINGS.color;
   const style: OverlayStyle = o.style === 'solid' || o.style === 'outline' ? o.style : 'glass';
+  const displayStyle: OverlayDisplayStyle = o.displayStyle === 'block' || o.displayStyle === 'stack' ? o.displayStyle : 'inline';
   const bgColor = typeof o.bgColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.bgColor) ? o.bgColor : DEFAULT_OVERLAY_SETTINGS.bgColor;
   const bgOpacity =
     typeof o.bgOpacity === 'number' && Number.isFinite(o.bgOpacity) ? Math.max(0, Math.min(100, Math.round(o.bgOpacity))) : 86;
@@ -204,6 +221,26 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
     typeof o.fontSize === 'number' && Number.isFinite(o.fontSize) ? Math.max(8, Math.min(30, Math.round(o.fontSize))) : 13;
   const width = typeof o.width === 'number' && Number.isFinite(o.width) ? Math.max(240, Math.min(1200, Math.round(o.width))) : null;
   const height = typeof o.height === 'number' && Number.isFinite(o.height) ? Math.max(20, Math.min(200, Math.round(o.height))) : null;
+  const usageRaw = (o.usageColor && typeof o.usageColor === 'object' ? o.usageColor : {}) as Partial<OverlayUsageColor>;
+  const hexOr = (v: unknown, fallback: string): string =>
+    typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? v : fallback;
+  let midThreshold =
+    typeof usageRaw.midThreshold === 'number' && Number.isFinite(usageRaw.midThreshold)
+      ? Math.max(1, Math.min(99, Math.round(usageRaw.midThreshold)))
+      : 60;
+  let highThreshold =
+    typeof usageRaw.highThreshold === 'number' && Number.isFinite(usageRaw.highThreshold)
+      ? Math.max(2, Math.min(100, Math.round(usageRaw.highThreshold)))
+      : 85;
+  if (highThreshold <= midThreshold) highThreshold = Math.min(100, midThreshold + 1);
+  const usageColor: OverlayUsageColor = {
+    enabled: Boolean(usageRaw.enabled),
+    low: hexOr(usageRaw.low, '#22c55e'),
+    mid: hexOr(usageRaw.mid, '#f59e0b'),
+    high: hexOr(usageRaw.high, '#ef4444'),
+    midThreshold,
+    highThreshold,
+  };
   return {
     enabled: Boolean(o.enabled),
     mode: o.mode === 'taskbar' ? 'taskbar' : 'float',
@@ -213,6 +250,8 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
     items,
     color,
     style,
+    displayStyle,
+    usageColor,
     bgColor,
     bgOpacity,
     itemColors,
@@ -480,6 +519,7 @@ function destroyOverlayWindow(): void {
   stopOverlayTicker();
   const win = overlayWindow;
   overlayWindow = null;
+  overlayEmbedded = false;
   try {
     win?.destroy();
   } catch {
@@ -492,6 +532,35 @@ function broadcastSettingsChanged(): void {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:settings-changed', settings);
   } catch {
     /* ignore */
+  }
+}
+
+/**
+ * taskbar 模式：把悬浮窗作为 Shell_TrayWnd 的子窗口嵌进任务栏图标区右侧，
+ * 与任务栏图标同级；其余模式恢复成普通置顶悬浮窗。
+ */
+function applyOverlayTaskbarEmbedding(): void {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  try {
+    if (settings.overlay.mode === 'taskbar') {
+      overlayWindow.setAlwaysOnTop(false);
+      overlayWindow.setMovable(false);
+      const size = overlayWindowSize();
+      embedOverlayInTaskbarBackground(overlayWindow.getNativeWindowHandle(), size.width, size.height);
+      overlayEmbedded = true;
+    } else if (overlayEmbedded) {
+      detachOverlayFromTaskbarBackground(overlayWindow.getNativeWindowHandle());
+      overlayEmbedded = false;
+      try {
+        overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+        overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch (e) {
+    overlayEmbedded = false;
+    console.warn('[overlay] taskbar embedding error:', e instanceof Error ? e.message : String(e));
   }
 }
 
@@ -521,12 +590,16 @@ function createOverlayWindow(): void {
       spellcheck: false,
     },
   });
-  overlayWindow.setAlwaysOnTop(true, 'screen-saver');
   overlayWindow.setSkipTaskbar(true);
-  try {
-    overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  } catch {
-    /* ignore */
+  if (settings.overlay.mode === 'taskbar') {
+    applyOverlayTaskbarEmbedding();
+  } else {
+    overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+    try {
+      overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    } catch {
+      /* ignore */
+    }
   }
   const devUrl = process.env.NETSCOPE_DEV_URL || process.env.VERGE_DEV_URL;
   if (devUrl) {
@@ -572,8 +645,13 @@ function syncOverlayWindow(): void {
   const bounds = computeOverlayBounds();
   overlayAdjusting = true;
   try {
-    overlayWindow.setBounds(bounds);
-    overlayWindow.setMovable(!settings.overlay.locked);
+    if (settings.overlay.mode === 'taskbar') {
+      applyOverlayTaskbarEmbedding();
+    } else {
+      if (overlayEmbedded) applyOverlayTaskbarEmbedding();
+      overlayWindow.setBounds(bounds);
+      overlayWindow.setMovable(!settings.overlay.locked);
+    }
   } finally {
     setTimeout(() => {
       overlayAdjusting = false;
