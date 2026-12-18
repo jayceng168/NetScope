@@ -1,7 +1,7 @@
 {
   "name": "netscope",
   "productName": "NetScope",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "NetScope — 通用流量与功耗记录工具",
   "main": "dist-electron/main.js",
   "author": "NetScope",
@@ -10,12 +10,15 @@
   "scripts": {
     "dev:web": "vite",
     "build:web": "vite build",
-    "build:electron": "tsc -p tsconfig.electron.json",
+    "build:electron": "node scripts/sync-overlay-layouts.cjs && tsc -p tsconfig.electron.json",
+    "sync:overlay-layouts": "node scripts/sync-overlay-layouts.cjs",
+    "check:overlay-layouts": "node scripts/sync-overlay-layouts.cjs --check",
     "build": "npm run build:web && npm run build:electron",
     "start": "npm run build && electron .",
     "capture:build": "dotnet publish capture/NetScope.Capture -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o capture/publish",
-    "dist:dir": "npm run build && electron-builder --win --x64 --dir",
-    "dist": "npm run build && electron-builder --win --x64"
+    "taskbar:build": "dotnet publish electron/native/taskbar-helper/NetScope.TaskbarHelper.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=none -p:DebugSymbols=false -p:EnableCompressionInSingleFile=true -o electron/native/taskbar-helper/publish",
+    "dist:dir": "npm run build && npm run capture:build && npm run taskbar:build && electron-builder --win --x64 --dir",
+    "dist": "npm run build && npm run capture:build && npm run taskbar:build && electron-builder --win --x64"
   },
   "dependencies": {
     "lucide-react": "1.93.0",
@@ -51,7 +54,14 @@
         "from": "capture/publish",
         "to": "capture",
         "filter": [
-          "**/*"
+          "NetScope.Capture.exe"
+        ]
+      },
+      {
+        "from": "electron/native/taskbar-helper/publish",
+        "to": "taskbar-helper",
+        "filter": [
+          "taskbar-helper.exe"
         ]
       },
       {

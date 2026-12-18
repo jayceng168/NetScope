@@ -280,8 +280,57 @@ export interface StorageStats {
 
 export type OverlayMode = 'float' | 'taskbar';
 export type OverlayStyle = 'glass' | 'solid' | 'outline';
-export type OverlayDisplayStyle = 'inline' | 'block' | 'stack';
+/** v1.2 六种布局：前三项与旧版同名，旧配置可直接沿用。 */
+export type OverlayDisplayStyle = 'inline' | 'block' | 'stack' | 'osd' | 'matrix' | 'gauge';
 export type OverlayItemKey = 'cpu' | 'mem' | 'gpu' | 'power' | 'traffic' | 'todayTraffic' | 'todayPower';
+export type OverlayLayoutId = OverlayDisplayStyle;
+export type OverlayTaskbarPosition = 'auto' | 'left' | 'right' | 'custom';
+export interface OverlayTaskbarPlacementState {
+  mode: OverlayTaskbarPosition;
+  ratio?: number;
+  offset?: number;
+}
+export type OverlayResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+export type OverlayInteraction = 'idle' | 'resizing' | 'moving' | 'taskbar-dragging';
+
+export interface OverlayInteractRequest {
+  type:
+    | 'resize-start'
+    | 'resize-move'
+    | 'resize-end'
+    | 'move-start'
+    | 'move-move'
+    | 'move-end'
+    | 'taskbar-drag-start'
+    | 'taskbar-drag-move'
+    | 'taskbar-drag-end'
+    | 'reset-size'
+    | 'reset-position'
+    | 'set-locked';
+  edge?: OverlayResizeEdge;
+  locked?: boolean;
+  screenX?: number;
+  screenY?: number;
+  cancel?: boolean;
+}
+
+export interface OverlayInteractResult {
+  ok: boolean;
+  error?: string;
+  rect: { x: number; y: number; width: number; height: number } | null;
+  status: OverlayStatus;
+}
+
+/** 悬浮窗 renderer 上报给主进程的实测尺寸约束（DIP）。 */
+export interface OverlayMetrics {
+  layout?: string;
+  fontSize?: number;
+  itemCount?: number;
+  minWidth: number;
+  minHeight: number;
+  recommendedWidth?: number;
+  recommendedHeight?: number;
+}
 
 export interface OverlayUsageColor {
   enabled: boolean;
@@ -302,6 +351,10 @@ export interface OverlaySettings {
   color: string;
   style: OverlayStyle;
   displayStyle: OverlayDisplayStyle;
+  /** 任务栏模式下横向定位：自动 / 靠左 / 靠右 / 自定义比例（滑杆 0..1 展示 0–100%）。 */
+  taskbarPosition: OverlayTaskbarPosition;
+  taskbarRatio: number;
+  taskbarOffset: number;
   usageColor: OverlayUsageColor;
   bgColor: string;
   bgOpacity: number;
@@ -327,9 +380,44 @@ export interface OverlayData {
   todayPowerWh: number | null;
 }
 
+/**
+ * 悬浮窗宿主回报的真实状态（由主进程 overlay host 产生，不是页面乐观值）。
+ * - embedded：任务栏内模式确实已嵌入真正的任务栏；
+ * - failed：最近一次尝试失败（失败原因在 reason）；
+ * - rect：最近一次实测窗口 bounds（DIP）。
+ */
+export interface OverlayStatus {
+  enabled: boolean;
+  mode: OverlayMode;
+  embedded: boolean;
+  failed: boolean;
+  reason: string | null;
+  rect: { x: number; y: number; width: number; height: number } | null;
+  locked: boolean;
+  x: number | null;
+  y: number | null;
+  /** width===null && height===null：窗口由内容自动决定尺寸。 */
+  autoSize: boolean;
+  contentSize: { width: number; height: number } | null;
+  minSize: { width: number; height: number };
+  recommendedSize: { width: number; height: number } | null;
+  scaleFactor: number;
+  interaction: OverlayInteraction;
+  /** 任务栏失败机读码（'no-space' | 'too-thin' | 'invalid-placement' | 'helper-not-found' | ...） */
+  reasonCode: string | null;
+  /** 任务栏嵌入失败已回退为可见桌面浮窗（此时 failed=true 且 reason 有值）。 */
+  fallback: boolean;
+  /** v1.2 taskbar 契约：实际落点槽位 / 机读失败原因 / 实际生效的 placement / 宿主 hwnd。 */
+  taskbarSlot?: string | null;
+  taskbarReasonCode?: 'no-space' | 'too-thin' | 'invalid-placement' | null;
+  taskbarPlacement?: OverlayTaskbarPlacementState | null;
+  taskbarParentHwnd?: number | null;
+}
+
 export interface OverlayState {
   config: OverlaySettings;
-  data: OverlayData;
+  data: OverlayData | null;
+  status?: OverlayStatus;
 }
 
 export interface Settings {

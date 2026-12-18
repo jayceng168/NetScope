@@ -6,11 +6,49 @@ import { CaptureService } from './capture';
 import { ProxySoftwareClient } from './proxy';
 import { resolveAppMeta } from './names';
 import { TrafficLimitService } from './limits';
-import { embedOverlayInTaskbarBackground, detachOverlayFromTaskbarBackground } from './taskbar';
+import {
+  attachOverlayToTaskbar,
+  beginTaskbarOverlayDrag,
+  detachOverlayFromTaskbar,
+  disposeTaskbarEmbedder,
+  endTaskbarOverlayDrag,
+  moveTaskbarOverlayDrag,
+  onTaskbarState,
+  setTaskbarOverlayLayout,
+  type TaskbarEmbedState,
+  type TaskbarLayoutResult,
+  type TaskbarPlacement,
+} from './taskbar';
+import { defaultFloatBounds, type DisplayLike } from './overlay-geometry';
+import { getOverlayLayoutConstraints, resolveOverlayLayout } from './overlay-layouts';
+import {
+  computeFloatBounds,
+  computeTaskbarGeometry,
+  desiredSize,
+  initialHostState,
+  nextSavedPosition,
+  pickTaskbarDisplay,
+  resizeFloatBounds,
+  statusFromState,
+  type OverlayHostState,
+  type OverlayInteraction,
+  type OverlayStatus,
+  type OverlayTaskbarStatus,
+  type OverlayTaskbarPlacement,
+} from './overlay-host';
+import {
+  isOverlayResizeEdge,
+  moveRectByDelta,
+  OVERLAY_MANUAL_SIZE_MAX,
+  OVERLAY_MANUAL_SIZE_MIN,
+  resizeRectByEdge,
+  type OverlayResizeEdge,
+} from './overlay-interaction';
 
 export type OverlayMode = 'float' | 'taskbar';
 export type OverlayStyle = 'glass' | 'solid' | 'outline';
-export type OverlayDisplayStyle = 'inline' | 'block' | 'stack';
+export type OverlayDisplayStyle = 'inline' | 'block' | 'stack' | 'osd' | 'matrix' | 'gauge';
+export type OverlayTaskbarPosition = 'auto' | 'left' | 'right' | 'custom';
 export type OverlayItemKey = 'cpu' | 'mem' | 'gpu' | 'power' | 'traffic' | 'todayTraffic' | 'todayPower';
 
 export interface OverlayUsageColor {
@@ -32,6 +70,12 @@ export interface OverlaySettings {
   color: string;
   style: OverlayStyle;
   displayStyle: OverlayDisplayStyle;
+  /** v1.2.0 任务栏位置：自动 / 最左 / 最右 / 自定义（滑杆+偏移）。 */
+  taskbarPosition: OverlayTaskbarPosition;
+  /** 0..1，仅 taskbarPosition==='custom' 生效。 */
+  taskbarRatio: number;
+  /** 整数物理 px，仅 custom 生效。 */
+  taskbarOffset: number;
   usageColor: OverlayUsageColor;
   bgColor: string;
   bgOpacity: number;
@@ -67,6 +111,9 @@ const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
   color: '#38bdf8',
   style: 'glass',
   displayStyle: 'inline',
+  taskbarPosition: 'auto',
+  taskbarRatio: 0.5,
+  taskbarOffset: 0,
   usageColor: { enabled: false, low: '#22c55e', mid: '#f59e0b', high: '#ef4444', midThreshold: 60, highThreshold: 85 },
   bgColor: '#0f172a',
   bgOpacity: 86,
@@ -149,8 +196,6 @@ let trayTimer: NodeJS.Timeout | null = null;
 const iconCache = new Map<string, string | null>();
 let overlayWindow: BrowserWindow | null = null;
 let overlayTimer: NodeJS.Timeout | null = null;
-let overlayAdjusting = false;
-let overlayEmbedded = false;
 
 function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0 B';
@@ -206,7 +251,22 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
   const y = typeof o.y === 'number' && Number.isFinite(o.y) ? Math.round(o.y) : null;
   const color = typeof o.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.color) ? o.color : DEFAULT_OVERLAY_SETTINGS.color;
   const style: OverlayStyle = o.style === 'solid' || o.style === 'outline' ? o.style : 'glass';
-  const displayStyle: OverlayDisplayStyle = o.displayStyle === 'block' || o.displayStyle === 'stack' ? o.displayStyle : 'inline';
+  const displayStyle: OverlayDisplayStyle =
+    o.displayStyle === 'block' ||
+    o.displayStyle === 'stack' ||
+    o.displayStyle === 'osd' ||
+    o.displayStyle === 'matrix' ||
+    o.displayStyle === 'gauge'
+      ? o.displayStyle
+      : 'inline';
+  const taskbarPosition: OverlayTaskbarPosition =
+    o.taskbarPosition === 'left' || o.taskbarPosition === 'right' || o.taskbarPosition === 'custom' ? o.taskbarPosition : 'auto';
+  const taskbarRatio =
+    typeof o.taskbarRatio === 'number' && Number.isFinite(o.taskbarRatio) ? Math.max(0, Math.min(1, o.taskbarRatio)) : 0.5;
+  const taskbarOffset =
+    typeof o.taskbarOffset === 'number' && Number.isFinite(o.taskbarOffset)
+      ? Math.max(-100000, Math.min(100000, Math.round(o.taskbarOffset)))
+      : 0;
   const bgColor = typeof o.bgColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(o.bgColor) ? o.bgColor : DEFAULT_OVERLAY_SETTINGS.bgColor;
   const bgOpacity =
     typeof o.bgOpacity === 'number' && Number.isFinite(o.bgOpacity) ? Math.max(0, Math.min(100, Math.round(o.bgOpacity))) : 86;
@@ -219,8 +279,15 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
   }
   const fontSize =
     typeof o.fontSize === 'number' && Number.isFinite(o.fontSize) ? Math.max(8, Math.min(30, Math.round(o.fontSize))) : 13;
-  const width = typeof o.width === 'number' && Number.isFinite(o.width) ? Math.max(240, Math.min(1200, Math.round(o.width))) : null;
-  const height = typeof o.height === 'number' && Number.isFinite(o.height) ? Math.max(20, Math.min(200, Math.round(o.height))) : null;
+  // v1.2 六布局字号可到 30：推荐外框最大 1824×456。旧上限 1200×200 会把
+  // osd 的推荐高 240（以及大字号下的推荐尺寸）截小，manual 值重启后又被压回。
+  // 全局硬边界与 studio 设置页、overlay-interaction 的拖动上限同一组常量：宽 60–2400、高 20–600。
+  const width = typeof o.width === 'number' && Number.isFinite(o.width)
+    ? Math.max(OVERLAY_MANUAL_SIZE_MIN.width, Math.min(OVERLAY_MANUAL_SIZE_MAX.width, Math.round(o.width)))
+    : null;
+  const height = typeof o.height === 'number' && Number.isFinite(o.height)
+    ? Math.max(OVERLAY_MANUAL_SIZE_MIN.height, Math.min(OVERLAY_MANUAL_SIZE_MAX.height, Math.round(o.height)))
+    : null;
   const usageRaw = (o.usageColor && typeof o.usageColor === 'object' ? o.usageColor : {}) as Partial<OverlayUsageColor>;
   const hexOr = (v: unknown, fallback: string): string =>
     typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? v : fallback;
@@ -251,6 +318,9 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
     color,
     style,
     displayStyle,
+    taskbarPosition,
+    taskbarRatio,
+    taskbarOffset,
     usageColor,
     bgColor,
     bgOpacity,
@@ -396,51 +466,633 @@ function createWindow(): void {
 }
 
 /* ------------------------------------------------------------------ */
-/* 桌面悬浮窗（v1.1）                                                  */
+/* 桌面悬浮窗（v1.1.3 重构：受管生命周期 + 真实状态）                    */
 /* ------------------------------------------------------------------ */
 
-interface OverlayRect {
-  x: number;
-  y: number;
+type OverlayRect = { x: number; y: number; width: number; height: number };
+
+let overlayHost: OverlayHostState = initialHostState();
+let overlayResizeTimer: NodeJS.Timeout | null = null;
+let overlayApplyingBounds = 0;
+let overlayEnvInstalled = false;
+let overlayTaskbarStateUnsubscribe: (() => void) | null = null;
+let overlayDestroyPromise: Promise<void> = Promise.resolve();
+let overlayFallbackActive = false;
+let overlayRebuildToken = 0;
+let overlayLayoutSignature = '';
+let overlayTaskbarLayoutSeq = 0;
+let overlayTaskbarLayoutChain: Promise<void> = Promise.resolve();
+
+/* ---------------- v1.2.0 悬浮窗直接操纵（主进程是唯一几何权威） ---------------- */
+
+interface OverlayInteractOutcome {
+  ok: boolean;
+  error?: string;
+  rect: OverlayRect | null;
+  status: OverlayStatus;
+}
+
+interface OverlayFloatGesture {
+  kind: 'resize' | 'move';
+  win: BrowserWindow;
+  startRect: OverlayRect;
+  lastRect: OverlayRect;
+  edge: OverlayResizeEdge | null;
+  startCursorX: number;
+  startCursorY: number;
+  timer: NodeJS.Timeout | null;
+}
+
+interface OverlayTaskbarGesture {
+  win: BrowserWindow;
+  handle: Buffer;
+  timer: NodeJS.Timeout | null;
+  chain: Promise<void>;
+  lastPlacement: TaskbarPlacement | null;
+  originalPlacement: OverlayTaskbarPlacement | null;
+  startPhysicalX: number;
+}
+
+let overlayFloatGesture: OverlayFloatGesture | null = null;
+let overlayTaskbarGesture: OverlayTaskbarGesture | null = null;
+let overlayTaskbarGestureStarting = false;
+
+const OVERLAY_INTERACTION_TICK_MS = 16;
+
+function overlayInteractionOutcome(ok: boolean, error?: string): OverlayInteractOutcome {
+  const rect = overlayCurrentRect();
+  return {
+    ok,
+    ...(error ? { error } : {}),
+    rect: rect ? { ...rect } : null,
+    status: currentOverlayStatus(),
+  };
+}
+
+function overlayCursorPoint(): { x: number; y: number } | null {
+  try {
+    const p = screen.getCursorScreenPoint();
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+    return { x: Math.round(p.x), y: Math.round(p.y) };
+  } catch {
+    return null;
+  }
+}
+
+function overlayRequestPoint(req: { screenX?: unknown; screenY?: unknown } | null | undefined): { x: number; y: number } | null {
+  if (req && typeof req.screenX === 'number' && Number.isFinite(req.screenX) && typeof req.screenY === 'number' && Number.isFinite(req.screenY)) {
+    return { x: Math.round(req.screenX), y: Math.round(req.screenY) };
+  }
+  return overlayCursorPoint();
+}
+
+function overlayWorkAreaForPoint(point: { x: number; y: number }): { area: OverlayRect; scaleFactor: number } {
+  try {
+    const d = screen.getDisplayNearestPoint(point);
+    return { area: { ...d.workArea }, scaleFactor: d.scaleFactor || 1 };
+  } catch {
+    return { area: overlayPrimaryWorkArea(), scaleFactor: 1 };
+  }
+}
+
+/** 当前 displayStyle + fontSize 的约束（DIP）；与 renderer overlayLayouts.ts 同值。 */
+function overlayLayoutConstraintsNow(): { min: { width: number; height: number }; recommended: { width: number; height: number } } {
+  const c = getOverlayLayoutConstraints(
+    resolveOverlayLayout(settings.overlay.displayStyle, settings.overlay.mode),
+    settings.overlay.fontSize,
+    settings.overlay.items.length,
+  );
+  return {
+    min: { width: c.minWidth, height: c.minHeight },
+    recommended: { width: c.recommendedWidth, height: c.recommendedHeight },
+  };
+}
+
+function overlayTaskbarPlacementFromSettings(): OverlayTaskbarPlacement {
+  const p = settings.overlay.taskbarPosition;
+  if (p === 'left' || p === 'right') return { mode: p };
+  if (p === 'custom') return { mode: 'custom', ratio: settings.overlay.taskbarRatio, offset: settings.overlay.taskbarOffset };
+  return { mode: 'auto' };
+}
+
+function overlayTaskbarPlacementKey(p: OverlayTaskbarPlacement | null | undefined): string {
+  if (!p) return '';
+  if (p.mode === 'custom') return `custom:${Number(p.ratio ?? 0.5).toFixed(6)}:${Math.round(Number(p.offset ?? 0))}`;
+  return p.mode;
+}
+
+function overlayTaskbarPhysicalMinSize(): { minWidth: number; minHeight: number } {
+  let scale = 1;
+  try {
+    const d = pickTaskbarDisplay(overlayDisplays()) ?? overlayDisplays()[0];
+    if (d && d.scaleFactor && d.scaleFactor > 0) scale = d.scaleFactor;
+  } catch {
+    /* ignore */
+  }
+  const c = overlayLayoutConstraintsNow().min;
+  return { minWidth: Math.max(1, Math.round(c.width * scale)), minHeight: Math.max(1, Math.round(c.height * scale)) };
+}
+
+function overlayTaskbarLayoutPatch(): {
   width: number;
   height: number;
+  minWidth: number;
+  minHeight: number;
+  placement: OverlayTaskbarPlacement;
+} {
+  const size = overlayTaskbarPhysicalSize();
+  const min = overlayTaskbarPhysicalMinSize();
+  return { width: size.width, height: size.height, minWidth: min.minWidth, minHeight: min.minHeight, placement: overlayTaskbarPlacementFromSettings() };
+}
+
+function overlayResetFloatGesture(): void {
+  const g = overlayFloatGesture;
+  if (!g) return;
+  if (g.timer) clearInterval(g.timer);
+  g.timer = null;
+  overlayFloatGesture = null;
+}
+
+function overlayStopTaskbarGestureTimer(g: OverlayTaskbarGesture): void {
+  if (g.timer) clearInterval(g.timer);
+  g.timer = null;
+}
+
+/** 取消任何进行中的直接操纵（窗口销毁 / 锁定 / 模式切换时）：不提交，回滚。 */
+function overlayCancelInteractions(): void {
+  if (overlayFloatGesture) overlayEndFloatGesture(false);
+  if (overlayTaskbarGesture) {
+    const g = overlayTaskbarGesture;
+    overlayStopTaskbarGestureTimer(g);
+    overlayTaskbarGesture = null;
+    overlayHost.interaction = 'idle';
+    try {
+      void endTaskbarOverlayDrag(g.handle, false).catch(() => undefined);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (overlayTaskbarGestureStarting && !overlayTaskbarGesture) overlayHost.interaction = 'idle';
+  overlayHost.interaction = 'idle';
+}
+
+function overlayTickFloatGesture(): void {
+  const g = overlayFloatGesture;
+  if (!g || !overlayWindow || overlayWindow !== g.win || g.win.isDestroyed()) return;
+  if (!settings.overlay.enabled) {
+    overlayEndFloatGesture(false);
+    return;
+  }
+  if (settings.overlay.locked) {
+    overlayEndFloatGesture(false);
+    return;
+  }
+  const p = overlayCursorPoint();
+  if (!p) return;
+  const { area, scaleFactor } = overlayWorkAreaForPoint(p);
+  const dx = p.x - g.startCursorX;
+  const dy = p.y - g.startCursorY;
+  let next: OverlayRect;
+  if (g.kind === 'resize' && g.edge) {
+    next = resizeRectByEdge(g.startRect, g.edge, dx, dy, overlayLayoutConstraintsNow().min, area, OVERLAY_MANUAL_SIZE_MAX);
+  } else {
+    next = moveRectByDelta(g.startRect, dx, dy, area);
+  }
+  if (next.x === g.lastRect.x && next.y === g.lastRect.y && next.width === g.lastRect.width && next.height === g.lastRect.height) return;
+  g.lastRect = next;
+  overlayHost.rect = { ...next };
+  overlayHost.scaleFactor = scaleFactor;
+  applyFloatBounds(g.win, next);
+  pushOverlayStatus();
+}
+
+function overlayStartFloatGesture(kind: 'resize' | 'move', req: Record<string, unknown>): OverlayInteractOutcome {
+  if (overlayFloatGesture || overlayTaskbarGesture || overlayTaskbarGestureStarting) return overlayInteractionOutcome(false, '另一个拖动正在进行');
+  const win = overlayWindow;
+  if (!win || win.isDestroyed() || !settings.overlay.enabled) return overlayInteractionOutcome(false, '悬浮窗未显示');
+  if (settings.overlay.locked) return overlayInteractionOutcome(false, '已锁定，无法调整');
+  if (settings.overlay.mode === 'taskbar' && overlayHost.taskbarStatus !== 'failed') {
+    return overlayInteractionOutcome(false, '任务栏模式下不支持桌面边角缩放');
+  }
+  if (kind === 'resize' && !isOverlayResizeEdge(req.edge)) return overlayInteractionOutcome(false, '无效的缩放手柄');
+  const point = overlayRequestPoint(req);
+  if (!point) return overlayInteractionOutcome(false, '无法读取光标位置');
+  const startRect = win.getBounds();
+  if (overlayResizeTimer) {
+    clearTimeout(overlayResizeTimer);
+    overlayResizeTimer = null;
+  }
+  const g: OverlayFloatGesture = {
+    kind,
+    win,
+    startRect: { ...startRect },
+    lastRect: { ...startRect },
+    edge: kind === 'resize' ? (req.edge as OverlayResizeEdge) : null,
+    startCursorX: point.x,
+    startCursorY: point.y,
+    timer: null,
+  };
+  overlayFloatGesture = g;
+  overlayHost.interaction = kind === 'resize' ? 'resizing' : 'moving';
+  const wa = overlayWorkAreaForPoint(point);
+  overlayHost.scaleFactor = wa.scaleFactor;
+  overlayHost.rect = { ...startRect };
+  g.timer = setInterval(overlayTickFloatGesture, OVERLAY_INTERACTION_TICK_MS);
+  overlayTickFloatGesture();
+  pushOverlayStatus();
+  return overlayInteractionOutcome(true);
+}
+
+function overlayEndFloatGesture(commit: boolean): void {
+  const g = overlayFloatGesture;
+  if (!g) return;
+  if (g.timer) clearInterval(g.timer);
+  g.timer = null;
+  overlayFloatGesture = null;
+  const rect = g.lastRect;
+  if (commit && settings.overlay.enabled && !settings.overlay.locked) {
+    if (g.kind === 'resize') {
+      // 北/西边拖拽会同时改变左上角；原实现只存 width/height，重新启用后
+      // x/y 仍为 null，窗口会按默认位置跳回右下角（v12-120-08 实测 878,586→1744,1180）。
+      settings = {
+        ...settings,
+        overlay: { ...settings.overlay, x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      };
+      overlayHost.manualSize = true;
+    } else {
+      settings = { ...settings, overlay: { ...settings.overlay, x: rect.x, y: rect.y } };
+    }
+    overlayHost.rect = { ...rect };
+    saveSettings();
+    sendOverlayConfig();
+    broadcastSettingsChanged();
+  } else {
+    try {
+      if (!g.win.isDestroyed()) applyFloatBounds(g.win, g.startRect);
+    } catch {
+      /* ignore */
+    }
+    overlayHost.rect = { ...g.startRect };
+  }
+  overlayHost.interaction = 'idle';
+  pushOverlayStatus();
+  pushOverlayData();
+}
+
+function overlayApplyTaskbarLayoutResult(result: TaskbarLayoutResult | null | undefined, win: BrowserWindow): void {
+  if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow !== win) return;
+  if (result && result.ok) {
+    overlayTaskbarEmbeddedSuccess(result.rect as OverlayRect | undefined, result);
+    try {
+      const d = screen.getDisplayMatching(win.getBounds());
+      overlayHost.scaleFactor = d.scaleFactor || 1;
+    } catch {
+      /* ignore */
+    }
+    pushOverlayStatus();
+  } else if (result) {
+    markOverlayTaskbarFailed(result.reason || overlayTaskbarReasonText(result.reasonCode), win, result.reasonCode);
+  }
+}
+
+function overlayTaskbarReasonText(code: string | undefined): string {
+  if (code === 'no-space') return '任务栏没有足够的可用空间，已回退为可见桌面浮窗';
+  if (code === 'too-thin') return '任务栏厚度不足，已回退为可见桌面浮窗';
+  if (code === 'invalid-placement') return '任务栏位置无效，已回退为可见桌面浮窗';
+  return '任务栏嵌入失败，已回退为可见桌面浮窗';
+}
+
+function overlayTaskbarPointerPhysicalX(point: { x: number; y: number }): number {
+  try {
+    const p = screen.dipToScreenPoint(point);
+    if (p && Number.isFinite(p.x)) return Math.round(p.x);
+  } catch {
+    /* ignore */
+  }
+  return Math.round(point.x);
+}
+
+async function overlayStartTaskbarGesture(req: Record<string, unknown>): Promise<OverlayInteractOutcome> {
+  if (overlayFloatGesture || overlayTaskbarGesture || overlayTaskbarGestureStarting) return overlayInteractionOutcome(false, '另一个拖动正在进行');
+  const win = overlayWindow;
+  if (!win || win.isDestroyed() || !settings.overlay.enabled) return overlayInteractionOutcome(false, '悬浮窗未显示');
+  if (settings.overlay.locked) return overlayInteractionOutcome(false, '已锁定，无法调整');
+  if (settings.overlay.mode !== 'taskbar' || overlayHost.taskbarStatus !== 'embedded') {
+    // 任务栏嵌入失败后已回退成普通桌面窗口：按桌面移动处理（renderer 仍会发 taskbar-drag-*）。
+    return overlayStartFloatGesture('move', req);
+  }
+  const point = overlayRequestPoint(req);
+  if (!point) return overlayInteractionOutcome(false, '无法读取光标位置');
+  let handle: Buffer;
+  try {
+    handle = win.getNativeWindowHandle();
+  } catch {
+    return overlayInteractionOutcome(false, '无法读取窗口句柄');
+  }
+  const startPhysicalX = overlayTaskbarPointerPhysicalX(point);
+  const originalPlacement = overlayTaskbarPlacementFromSettings();
+  overlayTaskbarGestureStarting = true;
+  overlayHost.interaction = 'taskbar-dragging';
+  pushOverlayStatus();
+  try {
+    const result = await beginTaskbarOverlayDrag(handle, startPhysicalX);
+    if (overlayWindow !== win || win.isDestroyed()) {
+      overlayTaskbarGestureStarting = false;
+      overlayHost.interaction = 'idle';
+      return overlayInteractionOutcome(false, '窗口已关闭');
+    }
+    if (!result || !result.ok) {
+      overlayTaskbarGestureStarting = false;
+      overlayHost.interaction = 'idle';
+      markOverlayTaskbarFailed(result?.reason || overlayTaskbarReasonText(result?.reasonCode), win, result?.reasonCode);
+      return overlayInteractionOutcome(false, result?.reason || '任务栏拖动开始失败');
+    }
+    const g: OverlayTaskbarGesture = {
+      win,
+      handle,
+      timer: null,
+      chain: Promise.resolve(),
+      lastPlacement: (result.placement as TaskbarPlacement | undefined) ?? null,
+      originalPlacement,
+      startPhysicalX,
+    };
+    overlayTaskbarGesture = g;
+    overlayTaskbarGestureStarting = false;
+    overlayTaskbarEmbeddedSuccess(result.rect as OverlayRect | undefined, result);
+    g.timer = setInterval(() => void overlayTickTaskbarGesture(), OVERLAY_INTERACTION_TICK_MS);
+    return overlayInteractionOutcome(true);
+  } catch (e) {
+    overlayTaskbarGestureStarting = false;
+    overlayHost.interaction = 'idle';
+    return overlayInteractionOutcome(false, e instanceof Error ? e.message : String(e));
+  }
+}
+
+function overlayTickTaskbarGesture(): void {
+  const g = overlayTaskbarGesture;
+  if (!g) return;
+  g.chain = g.chain.then(async () => {
+    if (overlayTaskbarGesture !== g) return;
+    const point = overlayCursorPoint();
+    if (!point) return;
+    const physicalX = overlayTaskbarPointerPhysicalX(point);
+    try {
+      const result = await moveTaskbarOverlayDrag(g.handle, physicalX);
+      if (overlayTaskbarGesture !== g) return;
+      if (result && result.ok) {
+        g.lastPlacement = (result.placement as TaskbarPlacement | undefined) ?? g.lastPlacement;
+        overlayApplyTaskbarLayoutResult(result, g.win);
+      } else if (result) {
+        overlayStopTaskbarGestureTimer(g);
+        overlayTaskbarGesture = null;
+        overlayHost.interaction = 'idle';
+        markOverlayTaskbarFailed(result.reason || overlayTaskbarReasonText(result.reasonCode), g.win, result.reasonCode);
+      }
+    } catch (e) {
+      overlayStopTaskbarGestureTimer(g);
+      if (overlayTaskbarGesture === g) overlayTaskbarGesture = null;
+      overlayHost.interaction = 'idle';
+      markOverlayTaskbarFailed(e instanceof Error ? e.message : String(e), g.win);
+    }
+  });
+}
+
+function overlayPersistTaskbarPlacement(placement: TaskbarPlacement | null | undefined): void {
+  if (!placement) return;
+  const ratio = typeof placement.ratio === 'number' && Number.isFinite(placement.ratio) ? Math.max(0, Math.min(1, placement.ratio)) : settings.overlay.taskbarRatio;
+  const offset = typeof placement.offset === 'number' && Number.isFinite(placement.offset) ? Math.round(placement.offset) : settings.overlay.taskbarOffset;
+  settings = { ...settings, overlay: { ...settings.overlay, taskbarPosition: 'custom', taskbarRatio: ratio, taskbarOffset: offset } };
+  saveSettings();
+  sendOverlayConfig();
+  broadcastSettingsChanged();
+}
+
+async function overlayEndTaskbarGesture(commit: boolean): Promise<OverlayInteractOutcome> {
+  const g = overlayTaskbarGesture;
+  if (!g) return overlayInteractionOutcome(false, '没有进行中的任务栏拖动');
+  overlayStopTaskbarGestureTimer(g);
+  try {
+    await g.chain;
+  } catch {
+    /* ignore */
+  }
+  if (overlayTaskbarGesture !== g) return overlayInteractionOutcome(true);
+  let result: TaskbarLayoutResult | null = null;
+  try {
+    result = await endTaskbarOverlayDrag(g.handle, commit);
+  } catch (e) {
+    result = null;
+  }
+  overlayTaskbarGesture = null;
+  overlayHost.interaction = 'idle';
+  if (commit) {
+    if (result && result.ok) {
+      overlayApplyTaskbarLayoutResult(result, g.win);
+      overlayPersistTaskbarPlacement(result.placement ?? g.lastPlacement);
+    } else if (result) {
+      markOverlayTaskbarFailed(result.reason || overlayTaskbarReasonText(result.reasonCode), g.win, result.reasonCode);
+    }
+  } else if (result && result.ok) {
+    overlayApplyTaskbarLayoutResult(result, g.win);
+  }
+  pushOverlayStatus();
+  pushOverlayData();
+  return overlayInteractionOutcome(true);
+}
+
+function overlayResetAutoSize(): void {
+  if (overlayFloatGesture) overlayEndFloatGesture(false);
+  if (overlayTaskbarGesture) {
+    overlayStopTaskbarGestureTimer(overlayTaskbarGesture);
+    overlayTaskbarGesture = null;
+    overlayHost.interaction = 'idle';
+  }
+  // “恢复自动尺寸”回到自动布局的基准位置：清掉手动尺寸以及为手动尺寸保留的锚点。
+  settings = { ...settings, overlay: { ...settings.overlay, x: null, y: null, width: null, height: null } };
+  overlayHost.contentSize = null;
+  overlayHost.manualSize = false;
+  saveSettings();
+  sendOverlayConfig();
+  syncOverlayWindow();
+  broadcastSettingsChanged();
+}
+
+function overlayResetPosition(): void {
+  if (overlayFloatGesture) overlayEndFloatGesture(false);
+  settings = {
+    ...settings,
+    overlay: { ...settings.overlay, x: null, y: null, taskbarPosition: 'auto', taskbarRatio: 0.5, taskbarOffset: 0 },
+  };
+  saveSettings();
+  sendOverlayConfig();
+  syncOverlayWindow();
+  broadcastSettingsChanged();
+}
+
+function overlaySetLocked(locked: boolean): void {
+  if (locked) overlayCancelInteractions();
+  settings = { ...settings, overlay: { ...settings.overlay, locked } };
+  saveSettings();
+  sendOverlayConfig();
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    try {
+      overlayWindow.setMovable(!locked && settings.overlay.mode === 'float');
+    } catch {
+      /* ignore */
+    }
+  }
+  pushOverlayStatus();
+  broadcastSettingsChanged();
+}
+
+async function handleOverlayInteract(raw: unknown): Promise<OverlayInteractOutcome> {
+  const req = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const type = typeof req.type === 'string' ? req.type : '';
+  switch (type) {
+    case 'resize-start':
+      return overlayStartFloatGesture('resize', req);
+    case 'resize-move':
+      if (!overlayFloatGesture || overlayFloatGesture.kind !== 'resize') return overlayInteractionOutcome(false, '没有进行中的缩放');
+      overlayTickFloatGesture();
+      return overlayInteractionOutcome(true);
+    case 'resize-end':
+      if (!overlayFloatGesture || overlayFloatGesture.kind !== 'resize') return overlayInteractionOutcome(false, '没有进行中的缩放');
+      overlayEndFloatGesture(!req.cancel);
+      return overlayInteractionOutcome(true);
+    case 'move-start':
+      return overlayStartFloatGesture('move', req);
+    case 'move-move':
+      if (!overlayFloatGesture || overlayFloatGesture.kind !== 'move') return overlayInteractionOutcome(false, '没有进行中的移动');
+      overlayTickFloatGesture();
+      return overlayInteractionOutcome(true);
+    case 'move-end':
+      if (!overlayFloatGesture || overlayFloatGesture.kind !== 'move') return overlayInteractionOutcome(false, '没有进行中的移动');
+      overlayEndFloatGesture(!req.cancel);
+      return overlayInteractionOutcome(true);
+    case 'taskbar-drag-start':
+      return overlayStartTaskbarGesture(req);
+    case 'taskbar-drag-move':
+      if (overlayTaskbarGesture) {
+        overlayTickTaskbarGesture();
+        return overlayInteractionOutcome(true);
+      }
+      if (overlayFloatGesture && overlayFloatGesture.kind === 'move') {
+        overlayTickFloatGesture();
+        return overlayInteractionOutcome(true);
+      }
+      return overlayInteractionOutcome(false, '没有进行中的任务栏拖动');
+    case 'taskbar-drag-end':
+      if (overlayTaskbarGesture) return overlayEndTaskbarGesture(!req.cancel);
+      if (overlayFloatGesture && overlayFloatGesture.kind === 'move') {
+        overlayEndFloatGesture(!req.cancel);
+        return overlayInteractionOutcome(true);
+      }
+      return overlayInteractionOutcome(false, '没有进行中的任务栏拖动');
+    case 'reset-size':
+      if (settings.overlay.locked) return overlayInteractionOutcome(false, '已锁定，无法调整');
+      overlayResetAutoSize();
+      return overlayInteractionOutcome(true);
+    case 'reset-position':
+      overlayResetPosition();
+      return overlayInteractionOutcome(true);
+    case 'set-locked':
+      overlaySetLocked(Boolean(req.locked));
+      return overlayInteractionOutcome(true);
+    default:
+      return overlayInteractionOutcome(false, '未知的悬浮窗交互操作');
+  }
+}
+
+function overlayDisplays(): DisplayLike[] {
+  try {
+    const all = screen.getAllDisplays();
+    let primaryId: number | null = null;
+    try {
+      primaryId = screen.getPrimaryDisplay().id;
+    } catch {
+      /* ignore */
+    }
+    const ordered = primaryId === null ? all : [...all.filter((d) => d.id === primaryId), ...all.filter((d) => d.id !== primaryId)];
+    return ordered.map((d) => ({
+      id: d.id,
+      bounds: { ...d.bounds },
+      workArea: { ...d.workArea },
+      scaleFactor: d.scaleFactor,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function overlayPrimaryWorkArea(): OverlayRect {
+  try {
+    return { ...screen.getPrimaryDisplay().workArea };
+  } catch {
+    return { x: 0, y: 0, width: 1920, height: 1080 };
+  }
+}
+
+/** 当前应使用的窗口尺寸：用户手动值 > renderer 实测内容尺寸 > displayStyle fallback。 */
+function overlayDesiredSize(): { width: number; height: number } {
+  if (settings.overlay.mode === 'taskbar') {
+    // 任务栏布局有自己独立的紧凑尺寸契约（470×40 / 470×32）：绝不复用 float 的
+    // contentSize 或用户拖出来的 width/height，否则会把横排宽度带进任务栏。
+    const c = getOverlayLayoutConstraints('taskbar', settings.overlay.fontSize, settings.overlay.items.length);
+    overlayHost.manualSize = false;
+    return { width: c.recommendedWidth, height: c.recommendedHeight };
+  }
+  overlayHost.manualSize = settings.overlay.width !== null || settings.overlay.height !== null;
+  return desiredSize(
+    overlayHost.contentSize,
+    settings.overlay.width,
+    settings.overlay.height,
+    settings.overlay.displayStyle,
+    settings.overlay.mode,
+    settings.overlay.fontSize,
+    settings.overlay.items.length,
+  );
 }
 
 function overlayWindowSize(): { width: number; height: number } {
-  const n = settings.overlay.items.length;
-  const width = settings.overlay.width ?? Math.max(300, Math.min(920, 120 + n * 104));
-  const height = settings.overlay.height ?? (settings.overlay.mode === 'taskbar' ? 34 : 62);
-  return { width, height };
+  return overlayDesiredSize();
 }
 
-function taskbarRectFor(display: { bounds: OverlayRect; workArea: OverlayRect }): OverlayRect | null {
-  const b = display.bounds;
-  const w = display.workArea;
-  if (w.y > b.y) return { x: b.x, y: b.y, width: b.width, height: w.y - b.y };
-  if (w.y + w.height < b.y + b.height) return { x: b.x, y: w.y + w.height, width: b.width, height: b.y + b.height - (w.y + w.height) };
-  if (w.x > b.x) return { x: b.x, y: b.y, width: w.x - b.x, height: b.height };
-  if (w.x + w.width < b.x + b.width) return { x: w.x + w.width, y: b.y, width: b.x + b.width - (w.x + w.width), height: b.height };
-  return null;
-}
-
-function computeOverlayBounds(): OverlayRect {
-  const display = screen.getPrimaryDisplay();
-  const wa = display.workArea;
-  const size = overlayWindowSize();
-  if (settings.overlay.mode === 'taskbar') {
-    const tr = taskbarRectFor(display);
-    if (tr) {
-      const width = Math.max(260, Math.min(size.width, tr.width - 200));
-      const height = Math.max(24, Math.min(size.height, tr.height - 2));
-      return { x: Math.round(tr.x + tr.width - width - 8), y: Math.round(tr.y + (tr.height - height) / 2), width, height };
+/** 当前窗口矩形（优先真实 getBounds，退回 state）。 */
+function overlayCurrentRect(): OverlayRect | null {
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    try {
+      return overlayWindow.getBounds();
+    } catch {
+      /* ignore */
     }
   }
-  if (settings.overlay.mode === 'float' && settings.overlay.x !== null && settings.overlay.y !== null) {
-    const x = Math.max(wa.x - size.width + 48, Math.min(settings.overlay.x, wa.x + wa.width - 48));
-    const y = Math.max(wa.y - size.height + 24, Math.min(settings.overlay.y, wa.y + wa.height - 24));
-    return { x: Math.round(x), y: Math.round(y), ...size };
+  return overlayHost.rect;
+}
+
+/** float 模式目标 bounds（含多屏/DPI 推理）。 */
+function computeOverlayBounds(): OverlayRect {
+  const displays = overlayDisplays();
+  const size = overlayDesiredSize();
+  try {
+    if (settings.overlay.mode === 'taskbar') {
+      const g = computeTaskbarGeometry(displays, size);
+      if (g) {
+        const tr = g.taskbar;
+        const w = Math.max(120, Math.min(size.width, Math.max(120, tr.width)));
+        const h = Math.max(16, Math.min(size.height, tr.height - 2));
+        return { x: tr.x, y: Math.round(tr.y + (tr.height - h) / 2), width: w, height: h };
+      }
+    }
+    return computeFloatBounds({
+      mode: 'float',
+      displays,
+      savedX: settings.overlay.x,
+      savedY: settings.overlay.y,
+      size,
+    });
+  } catch {
+    return defaultFloatBounds(overlayPrimaryWorkArea(), size);
   }
-  return { x: Math.round(wa.x + wa.width - size.width - 12), y: Math.round(wa.y + wa.height - size.height - 12), ...size };
 }
 
 function buildOverlayData(): Record<string, unknown> {
@@ -489,17 +1141,31 @@ function buildOverlayData(): Record<string, unknown> {
 
 function sendOverlayConfig(): void {
   if (overlayWindow && !overlayWindow.isDestroyed()) {
-    overlayWindow.webContents.send('overlay:config', settings.overlay);
+    try {
+      overlayWindow.webContents.send('overlay:config', settings.overlay);
+    } catch {
+      /* ignore transient send errors */
+    }
   }
 }
 
 function pushOverlayData(): void {
+  // 拖动期间每秒的多项 DB 查询会阻塞主线程并让拖动抖动：暂停数据刷新，结束后立刻补一帧。
+  if (overlayFloatGesture || overlayTaskbarGesture || overlayTaskbarGestureStarting) return;
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     try {
       overlayWindow.webContents.send('overlay:data', buildOverlayData());
     } catch {
       /* ignore transient send errors */
     }
+  }
+  // 主窗口的悬浮窗配置页「实时预览」用同一份真实数据：只给到设置页需要的（广播即可，量小）。
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('overlay:data', buildOverlayData());
+    }
+  } catch {
+    /* ignore */
   }
 }
 
@@ -515,15 +1181,369 @@ function stopOverlayTicker(): void {
   }
 }
 
-function destroyOverlayWindow(): void {
-  stopOverlayTicker();
-  const win = overlayWindow;
-  overlayWindow = null;
-  overlayEmbedded = false;
+/** 对外 OverlayStatus（真实状态：不乐观、不假装成功）。 */
+function currentOverlayStatus(): OverlayStatus {
   try {
-    win?.destroy();
+    const r = overlayCurrentRect();
+    const d = r ? screen.getDisplayMatching(r) : screen.getPrimaryDisplay();
+    if (d && Number.isFinite(d.scaleFactor) && d.scaleFactor > 0) overlayHost.scaleFactor = d.scaleFactor;
   } catch {
     /* ignore */
+  }
+  return statusFromState(overlayHost, {
+    enabled: settings.overlay.enabled,
+    mode: settings.overlay.mode,
+    locked: settings.overlay.locked,
+    x: settings.overlay.x,
+    y: settings.overlay.y,
+    width: settings.overlay.width,
+    height: settings.overlay.height,
+  });
+}
+
+function pushOverlayStatus(): void {
+  const st = currentOverlayStatus();
+  for (const win of [overlayWindow, mainWindow]) {
+    try {
+      if (win && !win.isDestroyed()) win.webContents.send('overlay:status', st);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** 把 overlay states 推给 mainWindow 的配置页。 */
+function notifyOverlayChanged(): void {
+  pushOverlayStatus();
+  broadcastSettingsChanged();
+}
+
+/** 窗口的 HWND 十进制字符串（与 taskbar helper 的 handle 参数同格式）。 */
+function overlayHandleString(win: BrowserWindow): string | null {
+  try {
+    const buf = win.getNativeWindowHandle();
+    if (buf && typeof buf.readBigInt64LE === 'function' && buf.length >= 8) return buf.readBigInt64LE(0).toString();
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+/** helper 的 rect 是屏幕物理像素，对外 OverlayStatus.rect 统一为 DIP。 */
+function overlayDipRect(rect: OverlayRect | null | undefined): OverlayRect | null {
+  if (!rect) return null;
+  try {
+    const d = screen.screenToDipRect(overlayWindow && !overlayWindow.isDestroyed() ? overlayWindow : null, rect);
+    return { x: Math.round(d.x), y: Math.round(d.y), width: Math.round(d.width), height: Math.round(d.height) };
+  } catch {
+    return { ...rect };
+  }
+}
+
+/** 传给 taskbar helper 的期望尺寸是物理像素（helper 按任务栏窗口的 DPI 计算槽位）。 */
+function overlayTaskbarPhysicalSize(size = overlayDesiredSize()): { width: number; height: number } {
+  let scale = 1;
+  try {
+    const displays = overlayDisplays();
+    const d = pickTaskbarDisplay(displays) ?? displays[0];
+    if (d && d.scaleFactor && d.scaleFactor > 0) scale = d.scaleFactor;
+  } catch {
+    /* ignore */
+  }
+  return { width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)) };
+}
+
+function overlayTaskbarSizeKey(size = overlayDesiredSize()): string {
+  const p = overlayTaskbarPhysicalSize(size);
+  return `${p.width}x${p.height}`;
+}
+
+function overlayTaskbarEmbeddedSuccess(
+  rectFromHelper?: OverlayRect | null,
+  meta?: { slot?: string; reasonCode?: string; placement?: TaskbarPlacement | OverlayTaskbarPlacement | null; parentHwnd?: number },
+): void {
+  overlayHost.taskbarStatus = 'embedded';
+  overlayHost.taskbarReason = null;
+  overlayHost.taskbarReasonCode = null;
+  if (meta) {
+    if (typeof meta.slot === 'string') overlayHost.taskbarSlot = meta.slot;
+    if (meta.placement) overlayHost.taskbarPlacement = meta.placement as OverlayTaskbarPlacement;
+    if (typeof meta.parentHwnd === 'number' && Number.isFinite(meta.parentHwnd)) overlayHost.taskbarParentHwnd = meta.parentHwnd;
+  }
+  overlayHost.lastAttachedSize = overlayTaskbarSizeKey();
+  const dip = overlayDipRect(rectFromHelper);
+  if (dip) {
+    overlayHost.embeddedRect = dip;
+    overlayHost.rect = dip;
+  }
+}
+
+/**
+ * taskbar 嵌入失败时的降级：不再原地 detach 复用已经被 SetParent 过的旧 hwnd
+ * （实测解除嵌入后 GetAncestor 仍可能指向 taskbar 子树，setBounds 也回不到桌面）。
+ * 改为等 detach 完成后销毁旧窗口，并新建一个真正的普通桌面顶层窗口；
+ * 对外状态仍是 failed + 原因（UI 显示），窗口几何/交互按 float 规则。
+ */
+function fallbackOverlayToFloat(): void {
+  const win = overlayWindow;
+  if (!win || win.isDestroyed() || settings.overlay.mode !== 'taskbar' || overlayFallbackActive) return;
+  const reason = overlayHost.taskbarReason || '任务栏嵌入失败';
+  const reasonCode = overlayHost.taskbarReasonCode;
+  const placement = overlayHost.taskbarPlacement;
+  const contentSize = overlayHost.contentSize;
+  const token = ++overlayRebuildToken;
+  overlayFallbackActive = true;
+  destroyOverlayWindow();
+  // destroyOverlayWindow 会清空 host 状态；等待销毁期间仍对外呈现 failed 原因。
+  overlayFallbackActive = true;
+  overlayHost.taskbarStatus = 'failed';
+  overlayHost.taskbarReason = reason;
+  overlayHost.taskbarReasonCode = reasonCode;
+  overlayHost.taskbarPlacement = placement;
+  overlayHost.lastMode = 'taskbar';
+  overlayHost.contentSize = contentSize;
+  pushOverlayStatus();
+  void overlayDestroyPromise.then(() => {
+    if (token !== overlayRebuildToken) return;
+    overlayFallbackActive = false;
+    if (!settings.overlay.enabled || settings.overlay.mode !== 'taskbar') return;
+    createOverlayWindow(reason);
+  });
+}
+
+function markOverlayTaskbarFailed(reason: string | undefined, win: BrowserWindow, reasonCode?: string): void {
+  if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow !== win) return;
+  if (settings.overlay.mode !== 'taskbar') return;
+  overlayHost.taskbarStatus = 'failed';
+  overlayHost.taskbarReason = reason || '任务栏嵌入失败';
+  overlayHost.taskbarReasonCode = reasonCode || null;
+  overlayHost.lastAttachedSize = '';
+  fallbackOverlayToFloat();
+  pushOverlayStatus();
+}
+
+/** 由 helper 的真实状态事件驱动（可能早于 attach promise resolve）。 */
+function applyTaskbarStateEvent(state: TaskbarEmbedState, handle: string): void {
+  const win = overlayWindow;
+  if (!win || win.isDestroyed()) return;
+  if (settings.overlay.mode !== 'taskbar') return;
+  const mine = overlayHandleString(win);
+  if (!mine || mine !== handle) return;
+  if (state.status === 'embedding') {
+    overlayHost.taskbarStatus = 'embedding';
+    overlayHost.taskbarReason = null;
+    overlayHost.taskbarReasonCode = null;
+  } else if (state.status === 'embedded') {
+    overlayTaskbarEmbeddedSuccess(state.rect as OverlayRect | undefined, state);
+  } else if (state.status === 'failed') {
+    overlayHost.taskbarStatus = 'failed';
+    overlayHost.taskbarReason = state.reason || '任务栏嵌入失败';
+    overlayHost.taskbarReasonCode = state.reasonCode || null;
+    overlayHost.lastAttachedSize = '';
+    fallbackOverlayToFloat();
+  } else if (state.status === 'detached') {
+    // 失败已进入桌面浮窗降级：保留 failed 状态与原因，不被后续 detached/idle 冲掉。
+    if (overlayHost.taskbarStatus !== 'failed') {
+      overlayHost.taskbarStatus = 'detached';
+      overlayHost.taskbarReason = null;
+    }
+  } else if (state.status === 'idle') {
+    if (overlayHost.taskbarStatus !== 'embedded' && overlayHost.taskbarStatus !== 'failed') overlayHost.taskbarStatus = 'idle';
+  }
+  pushOverlayStatus();
+}
+
+/** 订阅 helper 的真实状态迁移（全局只装一次）。 */
+function installOverlayEnvironmentListeners(): void {
+  if (overlayEnvInstalled) return;
+  overlayEnvInstalled = true;
+  try {
+    screen.on('display-added', overlayOnDisplayMetricsChanged);
+    screen.on('display-removed', overlayOnDisplayMetricsChanged);
+    screen.on('display-metrics-changed', overlayOnDisplayMetricsChanged);
+  } catch {
+    /* ignore */
+  }
+  try {
+    overlayTaskbarStateUnsubscribe = onTaskbarState((state, handle) => applyTaskbarStateEvent(state, handle));
+  } catch {
+    overlayTaskbarStateUnsubscribe = null;
+  }
+}
+
+function attachOverlayTaskbar(win: BrowserWindow, seq: number): void {
+  // 新的 attach 让此前在途的尺寸/位置重排结果失效，避免旧响应写回到新窗口。
+  overlayTaskbarLayoutSeq++;
+  let handle: Buffer;
+  try {
+    handle = win.getNativeWindowHandle();
+  } catch (e) {
+    markOverlayTaskbarFailed(`读取窗口句柄失败：${e instanceof Error ? e.message : String(e)}`, win);
+    return;
+  }
+  const hstr = overlayHandleString(win);
+  if (!hstr) {
+    markOverlayTaskbarFailed('无法读取窗口句柄', win);
+    return;
+  }
+  overlayHost.attachedHandle = hstr;
+  overlayHost.taskbarStatus = 'embedding';
+  overlayHost.taskbarReason = null;
+  overlayHost.taskbarReasonCode = null;
+  overlayFallbackActive = false;
+  pushOverlayStatus();
+
+  const requestKey = overlayTaskbarSizeKey();
+  let p: Promise<TaskbarLayoutResult & { parentHwnd?: number }>;
+  try {
+    p = attachOverlayToTaskbar(handle, overlayTaskbarLayoutPatch()) as Promise<TaskbarLayoutResult & { parentHwnd?: number }>;
+  } catch (e) {
+    p = Promise.resolve({ ok: false, status: 'failed' as OverlayTaskbarStatus, reason: e instanceof Error ? e.message : String(e) });
+  }
+  void p
+    .then((r) => {
+      // stale 回调：窗口已重建 / 模式已切换
+      if (seq !== overlayHost.attachSeq) return;
+      if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow !== win) return;
+      if (settings.overlay.mode !== 'taskbar') return;
+      if (r && r.ok) {
+        overlayTaskbarEmbeddedSuccess(r.rect as OverlayRect | undefined, r);
+        overlayHost.lastAttachedSize = requestKey;
+        if (overlayTaskbarSizeKey() !== requestKey) applyTaskbarEmbeddedSize(win);
+      } else {
+        markOverlayTaskbarFailed(r?.reason, win, r?.reasonCode);
+      }
+      pushOverlayStatus();
+    })
+    .catch((e) => {
+      if (seq !== overlayHost.attachSeq) return;
+      markOverlayTaskbarFailed(e instanceof Error ? e.message : String(e), win);
+    });
+}
+
+/** 已 embedded 后，内容尺寸/任务栏位置变化 → 让 helper 重排（物理像素）；失败按失败回退。
+ *  helper 的请求可能并发且响应不保证先后：用单调序号 + 串行链，只有最后一次请求的结果
+ *  能写回 host，避免旧响应把新拖动/滑杆的位置覆盖回去（位置回弹）。 */
+function applyTaskbarEmbeddedSize(win: BrowserWindow): void {
+  if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow !== win) return;
+  const key = overlayTaskbarSizeKey();
+  const desiredPlacement = overlayTaskbarPlacementFromSettings();
+  const placementChanged = overlayTaskbarPlacementKey(overlayHost.taskbarPlacement) !== overlayTaskbarPlacementKey(desiredPlacement);
+  if (overlayHost.lastAttachedSize === key && !placementChanged) return;
+  const patch = overlayTaskbarLayoutPatch();
+  overlayHost.lastAttachedSize = key;
+  const seq = ++overlayTaskbarLayoutSeq;
+  overlayTaskbarLayoutChain = overlayTaskbarLayoutChain
+    .then(async () => {
+      if (seq !== overlayTaskbarLayoutSeq) return;
+      if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow !== win) return;
+      if (settings.overlay.mode !== 'taskbar') return;
+      try {
+        const r = await setTaskbarOverlayLayout(win.getNativeWindowHandle(), patch);
+        if (seq !== overlayTaskbarLayoutSeq) return;
+        if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow !== win) return;
+        if (settings.overlay.mode !== 'taskbar') return;
+        if (r && r.ok) {
+          overlayTaskbarEmbeddedSuccess(r.rect as OverlayRect | undefined, r);
+        } else {
+          markOverlayTaskbarFailed(r?.reason || overlayTaskbarReasonText(r?.reasonCode) || '任务栏尺寸调整失败', win, r?.reasonCode);
+        }
+        pushOverlayStatus();
+      } catch (e) {
+        if (seq !== overlayTaskbarLayoutSeq) return;
+        markOverlayTaskbarFailed(e instanceof Error ? e.message : String(e), win);
+      }
+    })
+    .catch(() => undefined);
+}
+
+/** 把 taskbar 模式的窗口 detach 回普通浮窗（等 native 完成或超时，不阻塞事件循环）。 */
+function detachOverlayTaskbarQuietly(win: BrowserWindow): Promise<void> {
+  try {
+    const h = win.getNativeWindowHandle();
+    return Promise.race([
+      Promise.resolve(detachOverlayFromTaskbar(h)).catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+    ]);
+  } catch {
+    return Promise.resolve();
+  }
+}
+
+/** taskbar→float：等 detach 后销毁被嵌过的旧窗口，重建全新 hwnd 的普通桌面窗口。 */
+function rebuildOverlayWindowAsFloat(): void {
+  const win = overlayWindow;
+  if (!win || win.isDestroyed() || settings.overlay.mode !== 'float') return;
+  const contentSize = overlayHost.contentSize;
+  const token = ++overlayRebuildToken;
+  destroyOverlayWindow();
+  overlayHost.contentSize = contentSize;
+  pushOverlayStatus();
+  void overlayDestroyPromise.then(() => {
+    if (token !== overlayRebuildToken) return;
+    if (!settings.overlay.enabled || settings.overlay.mode !== 'float') return;
+    createOverlayWindow();
+  });
+}
+
+/** 防止 'moved' / setBounds 回环：设置 bounds 时静默。 */
+function applyFloatBounds(win: BrowserWindow, b: OverlayRect): void {
+  overlayApplyingBounds++;
+  try {
+    const cur = win.getBounds();
+    if (cur.x !== b.x || cur.y !== b.y || cur.width !== b.width || cur.height !== b.height) {
+      win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height });
+    }
+    overlayHost.rect = { ...b };
+  } catch {
+    /* ignore */
+  } finally {
+    setTimeout(() => {
+      overlayApplyingBounds = Math.max(0, overlayApplyingBounds - 1);
+    }, 200);
+  }
+}
+
+function destroyOverlayWindow(): void {
+  stopOverlayTicker();
+  overlayCancelInteractions();
+  if (overlayResizeTimer) {
+    clearTimeout(overlayResizeTimer);
+    overlayResizeTimer = null;
+  }
+  overlayHost.attachSeq++;
+  overlayTaskbarLayoutSeq++;
+  const win = overlayWindow;
+  overlayWindow = null;
+  overlayHost.windowAlive = false;
+  overlayHost.phase = 'disabled';
+  overlayHost.taskbarStatus = 'idle';
+  overlayHost.taskbarReason = null;
+  overlayHost.taskbarReasonCode = null;
+  overlayHost.taskbarSlot = null;
+  overlayHost.taskbarPlacement = null;
+  overlayHost.taskbarParentHwnd = null;
+  overlayHost.interaction = 'idle';
+  overlayHost.minSize = null;
+  overlayHost.recommendedSize = null;
+  overlayHost.embeddedRect = null;
+  overlayHost.attachedHandle = null;
+  overlayHost.rect = null;
+  overlayHost.contentSize = null;
+  overlayHost.lastMode = null;
+  overlayHost.lastAttachedSize = '';
+  overlayFallbackActive = false;
+  if (win && !win.isDestroyed()) {
+    // 先 detach（最多等 2s）再 destroy，避免留下 taskbar 子窗口残片。
+    overlayDestroyPromise = detachOverlayTaskbarQuietly(win).then(() => {
+      try {
+        if (!win.isDestroyed()) win.destroy();
+      } catch {
+        /* ignore */
+      }
+    });
+  } else {
+    overlayDestroyPromise = Promise.resolve();
   }
 }
 
@@ -535,51 +1555,206 @@ function broadcastSettingsChanged(): void {
   }
 }
 
-/**
- * taskbar 模式：把悬浮窗作为 Shell_TrayWnd 的子窗口嵌进任务栏图标区右侧，
- * 与任务栏图标同级；其余模式恢复成普通置顶悬浮窗。
- */
-function applyOverlayTaskbarEmbedding(): void {
-  if (!overlayWindow || overlayWindow.isDestroyed()) return;
-  try {
-    if (settings.overlay.mode === 'taskbar') {
-      overlayWindow.setAlwaysOnTop(false);
-      overlayWindow.setMovable(false);
-      const size = overlayWindowSize();
-      embedOverlayInTaskbarBackground(overlayWindow.getNativeWindowHandle(), size.width, size.height);
-      overlayEmbedded = true;
-    } else if (overlayEmbedded) {
-      detachOverlayFromTaskbarBackground(overlayWindow.getNativeWindowHandle());
-      overlayEmbedded = false;
+/** 针对当前 settings 重新同步悬浮窗窗口（唯一入口）。 */
+function syncOverlayWindow(): void {
+  if (overlayFloatGesture || overlayTaskbarGesture) overlayCancelInteractions();
+  // 布局/字号/模式变化后旧的“内容自然尺寸”不再可信：清掉让 recommended 尺寸接管，
+  // 等 renderer 重新测量后（reportOverlaySize）再按新布局收敛，避免尺寸被上一套布局撑住。
+  const layoutSignature = `${settings.overlay.displayStyle}|${settings.overlay.mode}|${settings.overlay.fontSize}`;
+  if (overlayLayoutSignature !== layoutSignature) {
+    overlayLayoutSignature = layoutSignature;
+    overlayHost.contentSize = null;
+    overlayHost.minSize = null;
+    overlayHost.recommendedSize = null;
+  }
+  capture?.setActive(Boolean(settings.overlay.enabled) || Boolean(mainWindow && mainWindow.isVisible()));
+  if (!settings.overlay.enabled) {
+    if (overlayWindow) destroyOverlayWindow();
+    pushOverlayStatus();
+    return;
+  }
+  if (!overlayWindow || overlayWindow.isDestroyed()) {
+    createOverlayWindow();
+    return;
+  }
+  reconcileOverlayWindow();
+  sendOverlayConfig();
+  pushOverlayData();
+  startOverlayTicker();
+}
+
+/** 已有窗口时：根据当前 settings（mode/locked/size）同步窗口状态。 */
+function reconcileOverlayWindow(): void {
+  const win = overlayWindow;
+  if (!win || win.isDestroyed()) return;
+  const mode = settings.overlay.mode;
+  const drift = overlayHost.lastMode !== null && overlayHost.lastMode !== mode;
+
+  if (mode === 'taskbar') {
+    if (overlayHost.taskbarStatus === 'failed' && !drift) {
+      // 已回退为新建的桌面浮窗：状态与原因保留给 UI，不再重复重建/重撞任务栏。
+      overlayHost.lastMode = mode;
+      pushOverlayStatus();
+      return;
+    }
+    try {
+      win.setMovable(false);
+      win.setAlwaysOnTop(false);
+    } catch {
+      /* ignore */
+    }
+    if (overlayHost.taskbarStatus === 'idle' || overlayHost.taskbarStatus === 'detached' || drift || (overlayHost.taskbarStatus === 'failed' && drift)) {
+      overlayHost.attachSeq++;
+      attachOverlayTaskbar(win, overlayHost.attachSeq);
+    } else if (
+      overlayHost.taskbarStatus === 'embedded' &&
+      (overlayHost.lastAttachedSize !== overlayTaskbarSizeKey() ||
+        overlayTaskbarPlacementKey(overlayHost.taskbarPlacement) !== overlayTaskbarPlacementKey(overlayTaskbarPlacementFromSettings()))
+    ) {
+      applyTaskbarEmbeddedSize(win);
+    }
+  } else {
+    // float 模式
+    if (overlayHost.taskbarStatus === 'embedded' || overlayHost.taskbarStatus === 'embedding') {
+      overlayHost.attachSeq++;
+      // 不复用被 SetParent 过的旧 hwnd：销毁后重建普通桌面窗口。
+      rebuildOverlayWindowAsFloat();
+      return;
+    } else {
+      if (overlayHost.taskbarStatus === 'failed') {
+        overlayHost.taskbarStatus = 'detached';
+        overlayHost.taskbarReason = null;
+        overlayHost.lastAttachedSize = '';
+      }
       try {
-        overlayWindow.setAlwaysOnTop(true, 'screen-saver');
-        overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+        win.setMovable(!settings.overlay.locked);
+        win.setAlwaysOnTop(true, 'screen-saver');
       } catch {
         /* ignore */
       }
+      const b = computeFloatBounds({
+        mode: 'float',
+        displays: overlayDisplays(),
+        savedX: settings.overlay.x,
+        savedY: settings.overlay.y,
+        size: overlayDesiredSize(),
+      });
+      applyFloatBounds(win, b);
     }
-  } catch (e) {
-    overlayEmbedded = false;
-    console.warn('[overlay] taskbar embedding error:', e instanceof Error ? e.message : String(e));
+  }
+  overlayHost.lastMode = mode;
+  pushOverlayStatus();
+}
+
+/** 按 renderer 实测内容尺寸调整窗口（防抖合并，避免连续 report 时抖动）。 */
+function queueOverlayContentSize(w: number, h: number): void {
+  if (!Number.isFinite(w) || !Number.isFinite(h)) return;
+  // 拖动中 renderer 的 ResizeObserver 会因窗口变化再报尺寸：忽略自动测量，避免与手动尺寸反弹。
+  if (overlayFloatGesture || overlayTaskbarGesture || overlayTaskbarGestureStarting) return;
+  const width = Math.round(w);
+  const height = Math.round(h);
+  if (width <= 0 || height <= 0) return;
+  if (overlayHost.contentSize && overlayHost.contentSize.width === width && overlayHost.contentSize.height === height) return;
+  overlayHost.contentSize = { width, height };
+  if (overlayResizeTimer) clearTimeout(overlayResizeTimer);
+  overlayResizeTimer = setTimeout(() => {
+    overlayResizeTimer = null;
+    applyOverlayContentSize();
+  }, 80);
+}
+
+function applyOverlayContentSize(): void {
+  const win = overlayWindow;
+  if (!win || win.isDestroyed() || !settings.overlay.enabled) return;
+  if (overlayFloatGesture || overlayTaskbarGesture || overlayTaskbarGestureStarting) return;
+  if (settings.overlay.mode !== 'taskbar' && (settings.overlay.width !== null || settings.overlay.height !== null)) return; // 用户手动尺寸优先（仅 float）
+  if (settings.overlay.mode === 'taskbar' && overlayHost.taskbarStatus === 'embedded') {
+    applyTaskbarEmbeddedSize(win);
+    return;
+  }
+  if (settings.overlay.mode === 'taskbar' && overlayHost.taskbarStatus === 'embedding') return; // attach resolve 后自查尺寸
+  const cur = win.getBounds();
+  const next = resizeFloatBounds(cur, overlayDesiredSize(), overlayDisplays());
+  applyFloatBounds(win, next);
+  pushOverlayStatus();
+}
+
+function overlayOnDisplayMetricsChanged(): void {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  if (overlayFloatGesture || overlayTaskbarGesture) overlayCancelInteractions();
+  if (settings.overlay.mode === 'taskbar' && overlayHost.taskbarStatus === 'embedded') {
+    overlayHost.taskbarStatus = 'detached';
+    overlayHost.lastAttachedSize = '';
+  }
+  syncOverlayWindow();
+}
+
+/** 悬浮窗原生右键菜单：锁定/解锁、恢复自动尺寸、重置位置。 */
+function showOverlayContextMenu(win: BrowserWindow): void {
+  if (!win || win.isDestroyed()) return;
+  const locked = settings.overlay.locked;
+  const menu = Menu.buildFromTemplate([
+    {
+      label: locked ? '解锁位置' : '锁定位置',
+      click: () => overlaySetLocked(!settings.overlay.locked),
+    },
+    {
+      label: '恢复自动尺寸',
+      click: () => overlayResetAutoSize(),
+    },
+    {
+      label: '重置位置',
+      click: () => overlayResetPosition(),
+    },
+  ]);
+  try {
+    menu.popup({ window: win });
+  } catch {
+    /* ignore */
   }
 }
 
-function createOverlayWindow(): void {
+function createOverlayWindow(fallbackReason: string | null = null): void {
   if (overlayWindow && !overlayWindow.isDestroyed()) return;
-  const bounds = computeOverlayBounds();
-  overlayWindow = new BrowserWindow({
+  overlayHost.attachSeq++;
+  overlayHost.phase = 'creating';
+  overlayHost.windowAlive = false;
+  overlayHost.taskbarStatus = fallbackReason !== null ? 'failed' : 'idle';
+  overlayHost.taskbarReason = fallbackReason;
+  overlayHost.taskbarReasonCode = null;
+  overlayHost.taskbarSlot = null;
+  overlayHost.taskbarPlacement = null;
+  overlayHost.taskbarParentHwnd = null;
+  overlayHost.minSize = null;
+  overlayHost.recommendedSize = null;
+  overlayHost.interaction = 'idle';
+  overlayHost.embeddedRect = null;
+  overlayHost.attachedHandle = null;
+  overlayHost.lastAttachedSize = '';
+  const floatLayout = fallbackReason !== null || settings.overlay.mode !== 'taskbar';
+  const bounds = fallbackReason !== null
+    ? computeFloatBounds({
+        mode: 'float',
+        displays: overlayDisplays(),
+        savedX: settings.overlay.x,
+        savedY: settings.overlay.y,
+        size: overlayDesiredSize(),
+      })
+    : computeOverlayBounds();
+  overlayHost.lastMode = settings.overlay.mode;
+  const win = new BrowserWindow({
     ...bounds,
     show: false,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
     resizable: false,
-    movable: true,
+    movable: floatLayout && !settings.overlay.locked,
     minimizable: false,
     maximizable: false,
     fullscreenable: false,
     skipTaskbar: true,
-    alwaysOnTop: true,
+    alwaysOnTop: floatLayout,
     hasShadow: false,
     title: 'NetScope 悬浮窗',
     webPreferences: {
@@ -590,13 +1765,14 @@ function createOverlayWindow(): void {
       spellcheck: false,
     },
   });
-  overlayWindow.setSkipTaskbar(true);
-  if (settings.overlay.mode === 'taskbar') {
-    applyOverlayTaskbarEmbedding();
-  } else {
-    overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+  overlayWindow = win;
+  overlayHost.windowAlive = true;
+  overlayHost.rect = { ...bounds };
+  win.setSkipTaskbar(true);
+  if (floatLayout) {
     try {
-      overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      win.setAlwaysOnTop(true, 'screen-saver');
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     } catch {
       /* ignore */
     }
@@ -604,64 +1780,79 @@ function createOverlayWindow(): void {
   const devUrl = process.env.NETSCOPE_DEV_URL || process.env.VERGE_DEV_URL;
   if (devUrl) {
     try {
-      void overlayWindow.loadURL(new URL('overlay.html', devUrl.endsWith('/') ? devUrl : devUrl + '/').toString());
+      void win.loadURL(new URL('overlay.html', devUrl.endsWith('/') ? devUrl : devUrl + '/').toString());
     } catch {
-      void overlayWindow.loadFile(path.join(app.getAppPath(), 'dist', 'overlay.html'));
+      void win.loadFile(path.join(app.getAppPath(), 'dist', 'overlay.html'));
     }
   } else {
-    void overlayWindow.loadFile(path.join(app.getAppPath(), 'dist', 'overlay.html'));
+    void win.loadFile(path.join(app.getAppPath(), 'dist', 'overlay.html'));
   }
-  overlayWindow.once('ready-to-show', () => overlayWindow?.showInactive());
-  overlayWindow.webContents.once('did-finish-load', () => {
+  win.once('ready-to-show', () => {
+    if (win.isDestroyed()) return;
+    try {
+      win.showInactive();
+    } catch {
+      /* ignore */
+    }
+    overlayHost.phase = 'ready';
+  });
+  win.webContents.once('did-finish-load', () => {
     sendOverlayConfig();
     pushOverlayData();
+    pushOverlayStatus();
   });
-  overlayWindow.on('moved', () => {
-    if (!overlayWindow || overlayAdjusting) return;
-    if (settings.overlay.mode !== 'float' || settings.overlay.locked) return;
-    const [x, y] = overlayWindow.getPosition();
-    if (settings.overlay.x === x && settings.overlay.y === y) return;
-    settings = { ...settings, overlay: { ...settings.overlay, x, y } };
+  win.webContents.on('context-menu', () => showOverlayContextMenu(win));
+  win.on('moved', () => {
+    if (!overlayWindow || overlayWindow !== win || win.isDestroyed()) return;
+    if (overlayApplyingBounds > 0) return;
+    if (!floatLayout || settings.overlay.locked) return;
+    const [x, y] = win.getPosition();
+    const next = nextSavedPosition(floatLayout ? 'float' : settings.overlay.mode, settings.overlay.locked, x, y);
+    if (!next) return;
+    if (settings.overlay.x === next.x && settings.overlay.y === next.y) return;
+    settings = { ...settings, overlay: { ...settings.overlay, x: next.x, y: next.y } };
+    overlayHost.rect = { ...(overlayHost.rect ?? win.getBounds()), x: next.x, y: next.y } as OverlayRect;
     saveSettings();
-    broadcastSettingsChanged();
+    notifyOverlayChanged();
+    pushOverlayStatus();
   });
-  overlayWindow.on('closed', () => {
+  win.on('closed', () => {
+    if (overlayWindow !== win) return;
     overlayWindow = null;
+    overlayHost.windowAlive = false;
+    overlayHost.phase = 'disabled';
     stopOverlayTicker();
+    overlayHost.attachSeq++;
+    overlayHost.taskbarStatus = 'idle';
+    overlayHost.taskbarReason = null;
+    overlayHost.taskbarReasonCode = null;
+    overlayHost.taskbarSlot = null;
+    overlayHost.taskbarPlacement = null;
+    overlayHost.taskbarParentHwnd = null;
+    overlayHost.interaction = 'idle';
+    overlayHost.minSize = null;
+    overlayHost.recommendedSize = null;
+    overlayHost.embeddedRect = null;
+    overlayHost.attachedHandle = null;
+    overlayHost.rect = null;
+    overlayHost.lastMode = null;
+    overlayHost.lastAttachedSize = '';
+    pushOverlayStatus();
   });
   startOverlayTicker();
-}
+  pushOverlayStatus();
 
-function syncOverlayWindow(): void {
-  capture?.setActive(Boolean(settings.overlay.enabled) || Boolean(mainWindow && mainWindow.isVisible()));
-  if (!settings.overlay.enabled) {
-    destroyOverlayWindow();
-    return;
-  }
-  if (!overlayWindow || overlayWindow.isDestroyed()) {
-    createOverlayWindow();
-    return;
-  }
-  const bounds = computeOverlayBounds();
-  overlayAdjusting = true;
-  try {
-    if (settings.overlay.mode === 'taskbar') {
-      applyOverlayTaskbarEmbedding();
-    } else {
-      if (overlayEmbedded) applyOverlayTaskbarEmbedding();
-      overlayWindow.setBounds(bounds);
-      overlayWindow.setMovable(!settings.overlay.locked);
+  if (!floatLayout) {
+    overlayHost.attachSeq++;
+    attachOverlayTaskbar(win, overlayHost.attachSeq);
+  } else {
+    try {
+      win.setMovable(!settings.overlay.locked);
+    } catch {
+      /* ignore */
     }
-  } finally {
-    setTimeout(() => {
-      overlayAdjusting = false;
-    }, 250);
   }
-  sendOverlayConfig();
-  pushOverlayData();
-  startOverlayTicker();
 }
-
 function showMainWindow(): void {
   if (!tray) createTray();
   if (!mainWindow) {
@@ -824,6 +2015,39 @@ async function switchDataDir(target: string): Promise<{ ok: boolean; error?: str
   }
 }
 
+/**
+ * renderer 的 OverlayWidget 在 layout/fontSize 变化后回报自测约束（DIP）。
+ * 只接受与当前配置匹配的一份；minSize/recommendedSize 进 overlayHost 状态给 UI。
+ */
+function overlayApplyReportedMetrics(raw: unknown): void {
+  if (!raw || typeof raw !== 'object') return;
+  const m = raw as Record<string, unknown>;
+  const wantLayout = resolveOverlayLayout(settings.overlay.displayStyle, settings.overlay.mode);
+  if (typeof m.layout === 'string' && m.layout !== wantLayout) return;
+  if (typeof m.fontSize === 'number' && Math.abs(m.fontSize - settings.overlay.fontSize) > 0.01) return;
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const minWidth = Math.round(num(m.minWidth));
+  const minHeight = Math.round(num(m.minHeight));
+  const recommendedWidth = Math.round(num(m.recommendedWidth));
+  const recommendedHeight = Math.round(num(m.recommendedHeight));
+  if (minWidth <= 0 || minHeight <= 0 || recommendedWidth <= 0 || recommendedHeight <= 0) return;
+  if (minWidth > 10000 || minHeight > 10000 || recommendedWidth > 20000 || recommendedHeight > 20000) return;
+  overlayHost.minSize = { width: minWidth, height: minHeight };
+  overlayHost.recommendedSize = { width: Math.max(minWidth, recommendedWidth), height: Math.max(minHeight, recommendedHeight) };
+  pushOverlayStatus();
+  if (
+    (settings.overlay.mode === 'taskbar' ||
+      (settings.overlay.width === null && settings.overlay.height === null)) &&
+    !overlayFloatGesture &&
+    !overlayTaskbarGesture &&
+    !overlayTaskbarGestureStarting
+  ) {
+    setTimeout(() => {
+      if (!overlayFloatGesture && !overlayTaskbarGesture && !overlayTaskbarGestureStarting) applyOverlayContentSize();
+    }, 0);
+  }
+}
+
 function registerIpc(): void {
   ipcMain.handle('app:getSettings', () => ({
     settings,
@@ -838,7 +2062,22 @@ function registerIpc(): void {
     },
   }));
 
-  ipcMain.handle('overlay:getState', () => ({ config: settings.overlay, data: buildOverlayData() }));
+  ipcMain.handle('overlay:getStatus', () => currentOverlayStatus());
+  ipcMain.handle('overlay:getState', () => ({ config: settings.overlay, data: buildOverlayData(), status: currentOverlayStatus() }));
+  ipcMain.on('overlay:resize', (event, w: unknown, h: unknown) => {
+    if (!overlayWindow || overlayWindow.isDestroyed() || event.sender !== overlayWindow.webContents) return;
+    if (typeof w === 'number' && typeof h === 'number') queueOverlayContentSize(w, h);
+  });
+  ipcMain.on('overlay:metrics', (event, metrics: unknown) => {
+    if (!overlayWindow || overlayWindow.isDestroyed() || event.sender !== overlayWindow.webContents) return;
+    overlayApplyReportedMetrics(metrics);
+  });
+  ipcMain.handle('overlay:interact', async (event, req: unknown) => {
+    if (!overlayWindow || overlayWindow.isDestroyed() || event.sender !== overlayWindow.webContents) {
+      return { ok: false, error: '无权限', rect: null, status: currentOverlayStatus() };
+    }
+    return handleOverlayInteract(req);
+  });
   ipcMain.handle('overlay:update', (_e, patch: Partial<OverlaySettings>) => {
     settings = normalizeSettings({ ...settings, overlay: { ...settings.overlay, ...(patch || {}) } });
     saveSettings();
@@ -1059,6 +2298,12 @@ async function shutdown(): Promise<void> {
   if (pruneTimer) clearInterval(pruneTimer);
   destroyOverlayWindow();
   try {
+    await overlayDestroyPromise;
+    await disposeTaskbarEmbedder();
+  } catch {
+    /* ignore */
+  }
+  try {
     await limitService.stop();
   } catch {
     /* ignore */
@@ -1096,6 +2341,7 @@ if (!gotLock) {
     const silentStart = process.argv.includes('--silent');
     if (!silentStart) createWindow();
     createTray();
+    installOverlayEnvironmentListeners();
     syncOverlayWindow();
     applyLoginSetting();
     proxyClient.start();

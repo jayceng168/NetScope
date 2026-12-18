@@ -1,71 +1,1195 @@
-/* NetScope 桌面悬浮窗 —— 独立入口，不依赖主界面的主题变量 */
-* { box-sizing: border-box; }
-html, body, #root { width: 100%; height: 100%; margin: 0; }
-body { background: transparent; overflow: hidden; }
-#root { display: flex; }
+/* ==========================================================================
+   NetScope 2.2 — OverlayWidget 六套桌面 HUD 布局 + 任务栏双排布局
+   仅作用于 .ov-root 子树；不依赖外部资源，不设动画循环。
+   ========================================================================== */
 
 .ov-root {
+  --ov-font-size: 13px;
+  --ov-label-size: max(10px, calc(var(--ov-font-size) - 2px));
+  --ov-unit-size: max(10px, calc(var(--ov-font-size) - 1px));
+  --ov-sub-size: max(9px, calc(var(--ov-font-size) - 3px));
+  --ov-tb-label: clamp(9px, calc(var(--ov-font-size) * 0.78), 12px);
+  --ov-tb-num: clamp(11px, calc(var(--ov-font-size) * 1.05), 15px);
+  --ov-tb-unit: clamp(8px, calc(var(--ov-font-size) * 0.72), 11px);
+
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 8px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--ov-bg, rgba(15, 23, 42, 0.86));
+  color: var(--ov-color, #e2e8f0);
+  font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: var(--ov-font-size);
+  line-height: 1.2;
+  white-space: nowrap;
+  user-select: none;
+  cursor: default;
+  -webkit-app-region: drag;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(16px) saturate(145%);
+  -webkit-backdrop-filter: blur(16px) saturate(145%);
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+.ov-root.ov-fill {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+/* overlay.tsx 的 applyPageBase 只设了 html/body 的 100%；React 挂在 #root，
+   补上它，.ov-root.ov-fill 的 height:100% 才能解析（任务栏 470×36/32 的第二排
+   才不会继续按自然高 40 撑到视口外）。只命中含 ov-fill 的树，不影响其他页面。 */
+html:has(.ov-root.ov-fill),
+body:has(.ov-root.ov-fill),
+#root:has(.ov-root.ov-fill) {
   width: 100%;
   height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 12px;
-  border-radius: 14px;
-  font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
-  user-select: none;
-  -webkit-app-region: drag;
-  overflow: hidden;
-  color: #fff;
-  border: 1px solid transparent;
-  background: var(--ov-bg, rgba(15, 23, 42, .86));
+  min-width: 0;
+  min-height: 0;
 }
 
-.ov-float { border-radius: 14px; box-shadow: 0 4px 18px rgba(0, 0, 0, .22); }
-.ov-taskbar { border-radius: 5px; }
-
-.ov-glass {
-  border-color: color-mix(in srgb, var(--ov-color) 55%, transparent);
-  backdrop-filter: blur(14px);
+.ov-root.ov-solid {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.32);
 }
-.ov-solid { border-color: transparent; }
-.ov-outline { border-color: var(--ov-color); }
-.ov-light { color: #0f172a; }
 
-.ov-inner {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 16px;
-  width: 100%;
+.ov-root.ov-outline {
+  background: transparent !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: var(--ov-color, #e2e8f0);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16), 0 6px 18px rgba(0, 0, 0, 0.18);
+}
+
+.ov-root.ov-light {
+  border-color: rgba(15, 23, 42, 0.16);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.5);
+}
+
+.ov-root.ov-light.ov-outline {
+  border-color: var(--ov-color, #0f172a);
+}
+
+/* ---------- 通用文字与数值（tabular-nums 保证跳动数字等宽） ---------- */
+
+.ov-label {
+  display: inline-block;
+  font-size: var(--ov-label-size);
+  font-weight: 650;
+  letter-spacing: 0.045em;
+  line-height: 1.2;
+  opacity: 0.72;
   white-space: nowrap;
 }
-.ov-taskbar .ov-inner { gap: 10px; }
-.ov-chip { display: inline-flex; align-items: baseline; gap: 5px; line-height: 1.1; }
-.ov-label { font-size: calc(var(--ov-font-size, 13px) - 3px); opacity: .68; letter-spacing: .02em; }
-.ov-value { font-size: var(--ov-font-size, 13px); font-weight: 650; font-variant-numeric: tabular-nums; }
-.ov-taskbar .ov-label { font-size: calc(var(--ov-font-size, 13px) - 4px); }
-.ov-taskbar .ov-value { font-size: calc(var(--ov-font-size, 13px) - 2px); }
-.ov-empty { font-size: 12px; opacity: .75; }
 
-/* 显示样式：单行（默认）/ 分块 / 双行（标签在上、数值在下） */
-.ov-block .ov-inner { gap: 8px; align-items: stretch; }
-.ov-block .ov-chip {
+.ov-readout {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0;
+  white-space: nowrap;
+}
+
+.ov-num {
+  display: inline-block;
+  min-width: var(--ov-num-w, 3ch);
+  font-size: calc(var(--ov-font-size) + 3px);
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: right;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "tnum" 1, "lnum" 1;
+  letter-spacing: -0.01em;
+}
+
+.ov-unit {
+  display: inline-block;
+  margin-left: 1px;
+  font-size: var(--ov-unit-size);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  opacity: 0.68;
+}
+
+.ov-sub {
+  display: inline-block;
+  font-size: var(--ov-sub-size);
+  font-weight: 500;
+  line-height: 1.2;
+  opacity: 0.56;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-missing .ov-num,
+.ov-missing .ov-unit {
+  opacity: 0.42;
+}
+
+/* ---------- 微型条形 ---------- */
+
+.ov-minibar {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+
+.ov-minibar-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ov-accent, var(--ov-color, #e2e8f0));
+  transition: width 0.18s linear;
+}
+
+/* ---------- 上下行速率 ---------- */
+
+.ov-rates {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.ov-rate {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: nowrap;
+}
+
+.ov-rate .ov-num {
+  min-width: 3.5ch;
+  font-size: var(--ov-font-size);
+  font-weight: 700;
+}
+
+.ov-rate .ov-unit {
+  font-size: calc(var(--ov-font-size) - 2px);
+  margin-left: 1px;
+  opacity: 0.62;
+}
+
+.ov-rate-down {
+  color: #4ade80;
+}
+
+.ov-rate-up {
+  color: #38bdf8;
+}
+
+.ov-light .ov-rate-down {
+  color: #15803d;
+}
+
+.ov-light .ov-rate-up {
+  color: #0369a1;
+}
+
+.ov-arrow {
+  display: inline-block;
+  width: 0;
+  height: 0;
+  margin-right: 3px;
+  border-left: 3px solid transparent;
+  border-right: 3px solid transparent;
+  opacity: 0.88;
+  vertical-align: 0;
+}
+
+.ov-arrow-down {
+  border-top: 5px solid currentColor;
+  border-bottom: 0;
+}
+
+.ov-arrow-up {
+  border-bottom: 5px solid currentColor;
+  border-top: 0;
+}
+
+.ov-empty {
+  display: inline-block;
+  font-size: var(--ov-font-size);
+  opacity: 0.68;
+  padding: 2px 4px;
+}
+
+/* ==========================================================================
+   1. inline — 单行仪表条（宽阔场景：标题栏下面一条玻璃胶囊）
+   ========================================================================== */
+
+.ov-layout-inline {
+  padding: 6px 2px;
+  border-radius: 999px;
+}
+
+.ov-layout-inline .ov-inline-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+
+.ov-layout-inline .ov-cell {
+  position: relative;
+  align-items: baseline;
+  gap: 5px;
+  padding: 1px 12px 3px;
+}
+
+.ov-layout-inline .ov-cell + .ov-cell::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12%;
+  bottom: 10%;
+  width: 1px;
+  background: currentColor;
+  opacity: 0.16;
+}
+
+.ov-layout-inline .ov-cell::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 1.5px;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--ov-accent, currentColor), transparent 85%);
+  opacity: 0.85;
+}
+
+.ov-layout-inline .ov-num {
+  font-size: calc(var(--ov-font-size) + 3px);
+}
+
+.ov-layout-inline .ov-sub {
+  font-size: calc(var(--ov-label-size) - 1px);
+  opacity: 0.5;
+}
+
+.ov-layout-inline .ov-readout + .ov-sub {
+  margin-left: 6px;
+}
+
+.ov-layout-inline .ov-cell-traffic .ov-rates {
+  margin-left: 1px;
+}
+
+.ov-layout-inline[data-ov-tier="compact"] {
+  padding: 7px 7px;
+  border-radius: 13px;
+}
+
+.ov-layout-inline[data-ov-tier="compact"] .ov-inline-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  row-gap: 5px;
+  column-gap: 0;
+  width: 100%;
+}
+
+.ov-layout-inline[data-ov-tier="compact"] .ov-cell {
+  padding: 0 10px 3px;
+  white-space: normal;
+}
+
+.ov-layout-inline[data-ov-tier="compact"] .ov-cell::after {
+  left: 10px;
+  right: 10px;
+  opacity: 0.5;
+}
+
+/* ==========================================================================
+   2. block — 分块卡片（七个独立读数块，玻璃/实体/线框质感）
+   ========================================================================== */
+
+.ov-layout-block {
+  padding: 8px 10px;
+  border-radius: 16px;
+}
+
+.ov-layout-block .ov-block-grid {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+}
+
+.ov-layout-block .ov-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1 0 auto;
+  gap: 2px;
+  min-width: 62px;
+  padding: 8px 11px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.015));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.ov-layout-block .ov-cell::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 11px;
+  width: 16px;
+  height: 2px;
+  border-radius: 0 0 2px 2px;
+  background: var(--ov-accent, currentColor);
+}
+
+.ov-layout-block .ov-label {
+  font-size: var(--ov-label-size);
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  opacity: 0.68;
+}
+
+.ov-layout-block .ov-num {
+  font-size: calc(var(--ov-font-size) + 6px);
+  font-weight: 700;
+  text-align: left;
+}
+
+.ov-layout-block .ov-sub {
+  font-size: var(--ov-sub-size);
+}
+
+.ov-layout-block .ov-minibar {
+  height: 3px;
+  margin-top: 3px;
+}
+
+.ov-layout-block .ov-cell-traffic .ov-rates {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+
+.ov-layout-block .ov-cell-traffic .ov-rate .ov-num {
+  font-size: calc(var(--ov-font-size) + 1px);
+}
+
+.ov-layout-block[data-ov-tier="compact"] {
+  padding: 6px 7px;
+  border-radius: 12px;
+}
+
+.ov-layout-block[data-ov-tier="compact"] .ov-block-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.ov-layout-block[data-ov-tier="compact"] .ov-cell {
+  min-width: 0;
+  padding: 5px 7px 6px;
+}
+
+.ov-layout-block[data-ov-tier="compact"] .ov-num {
+  font-size: calc(var(--ov-font-size) + 2px);
+}
+
+.ov-layout-block[data-ov-tier="compact"] .ov-sub {
+  display: none;
+}
+
+.ov-layout-block[data-ov-tier="compact"] .ov-cell-traffic .ov-rates {
+  flex-direction: row;
+  gap: 5px;
+}
+
+/* ==========================================================================
+   3. stack — 双行读数（每个指标上下两行：label 在上、数值在下；分栏排列）
+   ========================================================================== */
+
+.ov-layout-stack {
+  padding: 8px 6px;
+  border-radius: 14px;
+}
+
+.ov-layout-stack .ov-stack-row {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+}
+
+.ov-layout-stack .ov-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1 1 auto;
+  gap: 1px;
+  min-width: 0;
+  padding: 0 14px 4px;
+}
+
+.ov-layout-stack .ov-cell + .ov-cell::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 2px;
+  width: 1px;
+  background: currentColor;
+  opacity: 0.17;
+}
+
+.ov-layout-stack .ov-label {
+  font-size: var(--ov-label-size);
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  opacity: 0.69;
+}
+
+.ov-layout-stack .ov-num {
+  font-size: calc(var(--ov-font-size) + 9px);
+  font-weight: 700;
+  line-height: 1.32;
+  text-align: left;
+}
+
+.ov-layout-stack .ov-sub {
+  font-size: var(--ov-sub-size);
+  opacity: 0.52;
+}
+
+.ov-layout-stack .ov-minibar {
+  height: 3px;
+  margin-top: 3px;
+}
+
+.ov-layout-stack .ov-cell-traffic .ov-rates {
+  gap: 5px;
+}
+
+.ov-layout-stack .ov-cell-traffic .ov-rate .ov-num {
+  font-size: calc(var(--ov-font-size) + 1px);
+}
+
+.ov-layout-stack[data-ov-tier="compact"] {
+  padding: 8px 8px;
+}
+
+.ov-layout-stack[data-ov-tier="compact"] .ov-stack-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  column-gap: 10px;
+  row-gap: 8px;
+  width: 100%;
+}
+
+.ov-layout-stack[data-ov-tier="compact"] .ov-cell {
+  padding: 0 0 3px;
+}
+
+.ov-layout-stack[data-ov-tier="compact"] .ov-cell + .ov-cell::before {
+  display: none;
+}
+
+.ov-layout-stack[data-ov-tier="compact"] .ov-num {
+  font-size: calc(var(--ov-font-size) + 4px);
+}
+
+.ov-layout-stack[data-ov-tier="compact"] .ov-sub {
+  display: none;
+}
+
+/* ==========================================================================
+   4. osd — 垂直游戏 OSD（描边高对比：游戏画面上纵向数值栈）
+   ========================================================================== */
+
+.ov-layout-osd {
+  display: flex;
+  align-items: stretch;
+  min-width: 17.5em;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border-width: 1px;
+}
+
+.ov-osd {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.ov-osd-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 0 4px;
+  margin-bottom: 3px;
+  border-bottom: 1px solid currentColor;
+  font-size: max(9px, calc(var(--ov-font-size) - 3px));
+  font-weight: 700;
+  letter-spacing: 0.15em;
+  opacity: 0.72;
+}
+
+.ov-osd-mark {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  background: var(--ov-color, #e2e8f0);
+}
+
+.ov-osd-title {
+  text-transform: uppercase;
+}
+
+.ov-osd-sub {
+  margin-left: auto;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  opacity: 0.66;
+}
+
+.ov-osd-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.ov-layout-osd .ov-cell {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
+  padding: 3px 0 4px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.17);
+  background: transparent;
+}
+
+.ov-layout-osd .ov-cell:last-child {
+  border-bottom: 0;
+}
+
+.ov-layout-osd .ov-cell::before {
+  content: attr(data-ov-index);
+  display: inline-block;
+  flex: 0 0 1.5em;
+  font-size: var(--ov-sub-size);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  opacity: 0.38;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-layout-osd .ov-label {
+  flex: 0 0 4.6em;
+  font-size: var(--ov-label-size);
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  opacity: 0.68;
+}
+
+.ov-layout-osd .ov-readout {
+  margin-left: auto;
+  justify-content: flex-end;
+}
+
+.ov-layout-osd .ov-num {
+  font-size: calc(var(--ov-font-size) + 5px);
+  text-align: right;
+}
+
+.ov-layout-osd .ov-sub {
+  display: none;
+}
+
+.ov-layout-osd .ov-cell-traffic .ov-rates {
+  margin-left: auto;
+  gap: 7px;
+}
+
+.ov-layout-osd .ov-cell-traffic .ov-rate .ov-num {
+  font-size: calc(var(--ov-font-size) + 1px);
+}
+
+.ov-layout-osd .ov-minibar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 1px;
+  height: 2px;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.ov-layout-osd[data-ov-tier="compact"] {
+  min-width: 0;
+  padding: 5px 8px;
+}
+
+.ov-layout-osd[data-ov-tier="compact"] .ov-osd-head {
+  display: none;
+}
+
+.ov-layout-osd[data-ov-tier="compact"] .ov-cell {
+  padding: 1px 0 2px;
+}
+
+/* ==========================================================================
+   5. matrix — 紧凑矩阵（4 列 × 2 行等宽网格：7 指标 + 1 品牌格）
+   ========================================================================== */
+
+.ov-layout-matrix {
+  padding: 5px;
+  border-radius: 10px;
+}
+
+.ov-layout-matrix .ov-matrix-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  width: 100%;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.24);
+  overflow: hidden;
+}
+
+.ov-layout-matrix .ov-cell {
+  display: flex;
   flex-direction: column;
   align-items: flex-start;
   justify-content: center;
   gap: 2px;
-  padding: 4px 8px;
-  border-radius: 7px;
-  background: rgba(255, 255, 255, .08);
-  border: 1px solid rgba(255, 255, 255, .1);
+  min-width: 0;
+  padding: 5px 6px 6px;
+  background: rgba(15, 23, 42, 0.34);
+  position: relative;
 }
-.ov-block .ov-label { font-size: calc(var(--ov-font-size, 13px) - 4px); opacity: .62; }
-.ov-stack .ov-inner { gap: 18px; align-items: stretch; }
-.ov-stack .ov-chip {
+
+.ov-light.ov-layout-matrix .ov-cell {
+  background: rgba(255, 255, 255, 0.42);
+}
+
+.ov-layout-matrix .ov-label {
+  font-size: var(--ov-label-size);
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  opacity: 0.7;
+}
+
+.ov-layout-matrix .ov-num {
+  font-size: calc(var(--ov-font-size) + 2px);
+  font-weight: 700;
+  text-align: left;
+}
+
+.ov-layout-matrix .ov-sub {
+  display: none;
+}
+
+.ov-layout-matrix .ov-minibar {
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  bottom: 2px;
+  width: auto;
+  height: 2px;
+}
+
+.ov-layout-matrix .ov-cell-traffic .ov-rates {
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
+  gap: 0;
+}
+
+.ov-layout-matrix .ov-cell-traffic .ov-rate .ov-num {
+  font-size: calc(var(--ov-font-size) + 1px);
+}
+
+.ov-matrix-brand {
+  display: flex;
+  flex-direction: column;
   justify-content: center;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 4px 9px;
+  background: transparent;
+  font-size: clamp(8px, calc(var(--ov-font-size) - 4px), 12px);
+  letter-spacing: 0.12em;
+  opacity: 0.42;
+  text-transform: uppercase;
+}
+
+.ov-matrix-brand-name {
+  font-weight: 700;
+}
+
+.ov-matrix-brand-tag {
+  /* 30px 字号的最小矩阵里副行会压到今日能耗的 kWh；品牌只保留 NETSCOPE 主字并封顶 12px。 */
+  display: none;
+}
+
+.ov-layout-matrix[data-ov-tier="compact"] {
+  padding: 3px;
+}
+
+.ov-layout-matrix[data-ov-tier="compact"] .ov-matrix-grid {
+  width: 100%;
+}
+
+.ov-layout-matrix[data-ov-tier="compact"] .ov-cell {
+  padding: 3px 5px 4px;
+}
+
+.ov-layout-matrix[data-ov-tier="compact"] .ov-num {
+  font-size: calc(var(--ov-font-size) + 1px);
+}
+
+/* 项数自适应：矩阵按实际占用的列数收紧（7 项仍保持 4×2 原样）。 */
+.ov-layout-matrix[data-ov-count="1"] .ov-matrix-grid {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.ov-layout-matrix[data-ov-count="2"] .ov-matrix-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+.ov-layout-matrix[data-ov-count="3"] .ov-matrix-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+.ov-layout-matrix[data-ov-count="4"] .ov-matrix-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+.ov-layout-matrix:not([data-ov-count="7"]) .ov-matrix-brand {
+  display: none;
+}
+
+/* ==========================================================================
+   6. gauge — 历史微曲线仪表（3 个 hero 各带实时 sparkline + 4 个读数条）
+   ========================================================================== */
+
+.ov-layout-gauge {
+  display: flex;
+  align-items: stretch;
+  width: 58.5em;
+  padding: 10px 12px 11px;
+  border-radius: 14px;
+}
+
+/* 少项仪表同样按 itemCountScale 收紧自然宽（系数与 overlayLayouts.ts 一致）。 */
+.ov-layout-gauge[data-ov-count="1"] { width: calc(58.5em * 0.52); }
+.ov-layout-gauge[data-ov-count="2"] { width: calc(58.5em * 0.60); }
+.ov-layout-gauge[data-ov-count="3"] { width: calc(58.5em * 0.68); }
+.ov-layout-gauge[data-ov-count="4"] { width: calc(58.5em * 0.76); }
+.ov-layout-gauge[data-ov-count="5"] { width: calc(58.5em * 0.84); }
+.ov-layout-gauge[data-ov-count="6"] { width: calc(58.5em * 0.92); }
+
+.ov-gauge-board {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.ov-gauge-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: max(8px, calc(var(--ov-font-size) - 3px));
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  line-height: 1.2;
+  opacity: 0.6;
+}
+
+.ov-gauge-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  letter-spacing: 0.08em;
+}
+
+.ov-gauge-live-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 5px #22c55e;
+}
+
+.ov-gauge-heroes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+}
+
+.ov-gauge-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  min-width: 0;
+  padding: 7px 9px 6px;
+  position: relative;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 9px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.015));
+}
+
+.ov-gauge-hero-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.ov-gauge-state {
+  font-size: max(8px, calc(var(--ov-font-size) - 4px));
+  letter-spacing: 0.06em;
+  opacity: 0.42;
+}
+
+.ov-gauge-hero .ov-readout {
+  display: flex;
+  align-items: baseline;
+  line-height: 1.2;
+}
+
+.ov-gauge-hero .ov-num {
+  font-size: calc(var(--ov-font-size) + 15px);
+  font-weight: 700;
+  min-width: 0;
+  text-align: left;
+}
+
+.ov-gauge-hero .ov-unit {
+  font-size: calc(var(--ov-font-size) + 1px);
+  margin-left: 3px;
+}
+
+.ov-spark {
+  display: block;
+  width: 100%;
+  height: 30px;
+  color: var(--ov-accent, var(--ov-color, #e2e8f0));
+  overflow: visible;
+}
+
+.ov-spark-line {
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.ov-spark-area {
+  fill: currentColor;
+  opacity: 0.12;
+}
+
+.ov-spark-dot {
+  fill: currentColor;
+}
+
+.ov-spark-empty line {
+  stroke: currentColor;
+  opacity: 0.22;
+}
+
+.ov-gauge-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ov-gauge-foot .ov-sub {
+  font-size: calc(var(--ov-sub-size) * 0.95);
+  opacity: 0.5;
+}
+
+.ov-gauge-hero .ov-minibar {
+  width: 45%;
+  height: 3px;
+  flex: none;
+}
+
+.ov-gauge-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+  align-items: stretch;
+}
+
+.ov-gauge-stat {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 8px 5px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.055);
+}
+
+.ov-gauge-stat.ov-cell-traffic {
+  grid-column: span 2;
+}
+
+.ov-gauge-stat .ov-label {
+  font-size: var(--ov-label-size);
+  opacity: 0.68;
+}
+
+.ov-gauge-stat .ov-num {
+  font-size: calc(var(--ov-font-size) + 3px);
+}
+
+.ov-gauge-stat .ov-sub {
+  display: none;
+}
+
+.ov-gauge-stat .ov-minibar {
+  display: none;
+}
+
+.ov-gauge-stat .ov-readout {
+  margin-left: auto;
+}
+
+.ov-gauge-stat .ov-cell-traffic .ov-rates,
+.ov-gauge-stat.ov-cell-traffic .ov-rates {
+  margin-left: auto;
+}
+
+.ov-gauge-stat.ov-cell-traffic .ov-rate .ov-num {
+  font-size: calc(var(--ov-font-size) + 1px);
+}
+
+.ov-layout-gauge[data-ov-tier="compact"] {
+  width: 100%;
+  padding: 7px 8px;
+}
+
+.ov-layout-gauge[data-ov-tier="compact"] .ov-gauge-hero .ov-num {
+  font-size: calc(var(--ov-font-size) + 9px);
+}
+
+.ov-layout-gauge[data-ov-tier="compact"] .ov-spark {
+  height: 22px;
+}
+
+/* ==========================================================================
+   taskbar — 任务栏专用两排四列（470×40 标准 / 470×32 紧凑），绝不隐藏任何项
+   ========================================================================== */
+
+.ov-layout-taskbar {
+  /* 真实任务栏可用高度会随系统/DPI 在 32–40 之间变化（主进程会把 40 夹到槽位高度）。
+     根容器必须填满外壳，由 data-ov-tier 只调整字号，不写死高度，避免 36 高时第二排被裁。 */
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  padding: 2px 8px;
+  border: none;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: stretch;
+  justify-content: stretch;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.ov-layout-taskbar .ov-tb-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  grid-auto-flow: row dense;
+  column-gap: 0;
+  row-gap: 0;
+  width: 100%;
+  height: 100%;
+  align-items: center;
+}
+
+.ov-layout-taskbar .ov-tb-cell {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 100%;
+  min-width: 0;
+  padding: 0 2px;
+  overflow: visible;
+  position: relative;
+}
+
+.ov-layout-taskbar .ov-tb-cell.ov-cell-traffic {
+  grid-column: span 2;
+}
+
+.ov-layout-taskbar .ov-label {
+  font-size: var(--ov-tb-label);
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+  opacity: 0.65;
+}
+
+.ov-layout-taskbar .ov-num {
+  font-size: var(--ov-tb-num);
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  min-width: var(--ov-num-w, 3ch);
+}
+
+.ov-layout-taskbar .ov-unit {
+  font-size: var(--ov-tb-unit);
+  margin-left: 1px;
+  line-height: 1.2;
+}
+
+.ov-layout-taskbar .ov-readout {
+  margin-left: auto;
   gap: 1px;
 }
-.ov-stack .ov-label { opacity: .62; }
+
+.ov-layout-taskbar .ov-sub {
+  display: none;
+}
+
+.ov-layout-taskbar .ov-minibar {
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  bottom: 0;
+  width: auto;
+  height: 1.5px;
+  opacity: 0.9;
+}
+
+.ov-layout-taskbar .ov-cell-traffic .ov-rates {
+  margin-left: auto;
+  gap: 4px;
+}
+
+.ov-layout-taskbar .ov-cell-traffic .ov-rate .ov-num {
+  font-size: var(--ov-tb-num);
+  min-width: 3.2ch;
+}
+
+.ov-layout-taskbar .ov-cell-traffic .ov-rate .ov-unit {
+  font-size: var(--ov-tb-unit);
+}
+
+.ov-layout-taskbar .ov-arrow {
+  margin-right: 2px;
+  border-left-width: 2px;
+  border-right-width: 2px;
+}
+
+.ov-layout-taskbar .ov-arrow-down {
+  border-top-width: 4px;
+}
+
+.ov-layout-taskbar .ov-arrow-up {
+  border-bottom-width: 4px;
+}
+
+.ov-layout-taskbar[data-ov-tier="compact"] {
+  height: 100%;
+  padding: 1px 8px;
+}
+
+.ov-layout-taskbar[data-ov-tier="compact"] .ov-tb-cell {
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.ov-layout-taskbar[data-ov-tier="compact"] .ov-label {
+  font-size: clamp(8px, calc(var(--ov-font-size) * 0.7), 11px);
+}
+
+.ov-layout-taskbar[data-ov-tier="compact"] .ov-num {
+  font-size: clamp(10px, calc(var(--ov-font-size) * 0.94), 13px);
+}
+
+.ov-layout-taskbar[data-ov-tier="compact"] .ov-unit {
+  font-size: clamp(8px, calc(var(--ov-font-size) * 0.66), 10px);
+}
+
+.ov-layout-taskbar[data-ov-tier="compact"] .ov-minibar {
+  height: 1px;
+}
+
+.ov-layout-taskbar[data-ov-tier="compact"] .ov-cell-traffic .ov-rates {
+  gap: 3px;
+}
+
+/* 项数自适应：任务栏固定两排，只按实际占用的列数收紧宽度（7 项仍是 4 列）。 */
+.ov-layout-taskbar[data-ov-count="1"] .ov-tb-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
+}
+.ov-layout-taskbar[data-ov-count="1"]:not(:has(.ov-cell-traffic)) .ov-tb-cell {
+  grid-column: span 2;
+}
+.ov-layout-taskbar[data-ov-count="2"] .ov-tb-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.ov-layout-taskbar[data-ov-count="2"]:not(:has(.ov-cell-traffic)) .ov-tb-grid {
+  grid-template-rows: minmax(0, 1fr);
+}
+.ov-layout-taskbar[data-ov-count="2"]:has(.ov-cell-traffic) .ov-tb-grid {
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+.ov-layout-taskbar[data-ov-count="3"] .ov-tb-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.ov-layout-taskbar[data-ov-count="4"] .ov-tb-grid,
+.ov-layout-taskbar[data-ov-count="5"] .ov-tb-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.ov-layout-taskbar[data-ov-count="6"] .ov-tb-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+/* ---------- v2.2.1：文字层级（数字为主角，标签退后，单位紧跟且更轻） ---------- */
+
+.ov-root .ov-label {
+  opacity: 0.56;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+}
+
+.ov-root .ov-unit {
+  margin-left: 1px;
+  opacity: 0.58;
+  font-weight: 600;
+}
+
+.ov-root .ov-sub {
+  opacity: 0.46;
+}
+
+.ov-root .ov-readout {
+  gap: 0;
+}

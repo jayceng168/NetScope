@@ -31,6 +31,7 @@ import {
   usePaged,
 } from '../components';
 import { buildCsv, formatBytes, formatPercent, paletteColor, rangeTitle } from '../format';
+import './traffic-page.css';
 
 interface Props {
   query: RangeQuery;
@@ -556,7 +557,7 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
   const viewPeak = viewData?.peak ?? null;
 
   return (
-    <div className="page-stack">
+    <div className="page-stack traffic-page">
       {error && <Notice tone="warn">刷新数据时出错：{error}（显示的是上次成功获取的数据）</Notice>}
 
       <div className="source-view-bar">
@@ -947,19 +948,47 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
             bodyClass="table-card-body"
           >
             <div className="limit-toolbar">
-              <span className="limit-toolbar-count">已选 {limitSelected.length} 款</span>
+              <span className="limit-toolbar-count traffic-selection-count" aria-live="polite">
+                <span className="traffic-count-chip traffic-count-chip-compare" data-testid="traffic-compare-count">
+                  对比 <strong>{activeIds.length}/5</strong>
+                </span>
+                <span className="traffic-count-chip traffic-count-chip-limit" data-testid="traffic-limit-count">
+                  限流已选 <strong>{limitSelected.length} 款</strong>
+                </span>
+              </span>
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => openLimitDialog()}>
                 <Gauge size={14} /> 设置流量 / 速度限制
               </button>
-              <span className="limit-toolbar-hint">勾选「限」列复选框（可表头全选、单选或多选）→ 为所选应用设置流量上限 / 速度上限及生效日期、时段、星期</span>
+              <span className="limit-toolbar-hint">
+                「对比」列：勾选要加入趋势图对比的应用（最多 5 款）。「限流」列：勾选要设置流量 / 速度上限的应用，可表头全选。
+              </span>
             </div>
             <div className="table-scroll">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th className="col-check" />
-                    <th className="col-check" title="勾选后可为这些应用设置流量 / 速度限制">
-                      <input type="checkbox" aria-label="全选限制对象" checked={allLimitSelected} onChange={toggleAllLimitSelect} />
+                    <th
+                      className="col-check traffic-check-th traffic-check-th-compare"
+                      scope="col"
+                      title="对比：勾选要加入趋势图对比的应用（最多 5 款）"
+                    >
+                      <span className="traffic-col-label">对比</span>
+                    </th>
+                    <th
+                      className="col-check traffic-check-th traffic-check-th-limit"
+                      scope="col"
+                      title="限流：勾选要设置流量 / 速度上限的应用（可表头全选）"
+                    >
+                      <span className="traffic-col-head">
+                        <span className="traffic-col-label">限流</span>
+                        <input
+                          type="checkbox"
+                          aria-label="全选限制对象"
+                          data-testid="traffic-limit-select-all"
+                          checked={allLimitSelected}
+                          onChange={toggleAllLimitSelect}
+                        />
+                      </span>
                     </th>
                     <th className="col-app sortable" onClick={() => onSort('name')}>
                       应用{sortArrow('name')}

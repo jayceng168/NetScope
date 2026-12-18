@@ -1,0 +1,86 @@
+/* Traffic page v1.2 — 「对比」「限流」两列说明与选择计数（全部作用域限定 .traffic-page） */
+
+.traffic-page .traffic-selection-count {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.traffic-page .traffic-count-chip {
+  display: inline-block;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-page .traffic-count-chip strong {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.traffic-page .traffic-count-chip-compare {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.traffic-page .traffic-count-chip-compare strong {
+  color: var(--accent-text);
+}
+
+.traffic-page .traffic-count-chip-limit {
+  border-color: var(--border-strong);
+  color: var(--text-2);
+}
+
+.traffic-page .traffic-count-chip-limit strong {
+  color: var(--text);
+}
+
+.traffic-page .traffic-check-th {
+  width: 44px;
+  min-width: 44px;
+  padding: 4px 2px !important;
+  text-align: center !important;
+  vertical-align: middle !important;
+  white-space: normal;
+}
+
+.traffic-page .traffic-check-th:first-child {
+  padding-left: 14px !important;
+}
+
+.traffic-page .traffic-col-head {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+
+.traffic-page .traffic-col-label {
+  display: block;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.traffic-page .traffic-check-th input[type='checkbox'] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}

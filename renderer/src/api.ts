@@ -4,9 +4,13 @@ import type {
   ClashStatus,
   HardwareSummary,
   LiveData,
+  OverlayInteractRequest,
+  OverlayInteractResult,
+  OverlayMetrics,
   OverlayData,
   OverlaySettings,
   OverlayState,
+  OverlayStatus,
   Overview,
   PeriodStats,
   PowerSummary,
@@ -56,6 +60,11 @@ export interface VergeApi {
   saveTrafficLimits(rules: TrafficLimitRule[]): Promise<TrafficLimitState>;
   getOverlayState(): Promise<OverlayState>;
   updateOverlay(patch: Partial<OverlaySettings>): Promise<OverlaySettings>;
+  /** 可选：旧版 preload 没有这个通道（由 api 包装层守卫） */
+  getOverlayStatus?(): Promise<OverlayStatus>;
+  onOverlayStatus?(cb: (status: OverlayStatus) => void): () => void;
+  overlayInteract?(req: OverlayInteractRequest): Promise<OverlayInteractResult>;
+  reportOverlayMetrics?(metrics: OverlayMetrics): void;
   quitApp(): Promise<void>;
   getIcons(paths: string[]): Promise<Record<string, string | null>>;
   refreshClash(): Promise<ClashStatus>;
@@ -112,6 +121,21 @@ export const api: VergeApi = {
   updateOverlay: (patch: Partial<OverlaySettings>): Promise<OverlaySettings> => {
     if (typeof ns.updateOverlay === 'function') return ns.updateOverlay(patch);
     return Promise.reject(new Error('当前版本主进程尚未提供 updateOverlay 接口'));
+  },
+  getOverlayStatus: (): Promise<OverlayStatus> => {
+    if (typeof ns.getOverlayStatus === 'function') return ns.getOverlayStatus();
+    return Promise.reject(new Error('当前版本主进程尚未提供 getOverlayStatus 接口'));
+  },
+  onOverlayStatus: (cb: (status: OverlayStatus) => void): (() => void) => {
+    if (typeof ns.onOverlayStatus === 'function') return ns.onOverlayStatus(cb);
+    return () => undefined;
+  },
+  overlayInteract: (req: OverlayInteractRequest): Promise<OverlayInteractResult> => {
+    if (typeof ns.overlayInteract === 'function') return ns.overlayInteract(req);
+    return Promise.reject(new Error('当前版本主进程尚未提供 overlayInteract 接口'));
+  },
+  reportOverlayMetrics: (metrics: OverlayMetrics): void => {
+    if (typeof ns.reportOverlayMetrics === 'function') ns.reportOverlayMetrics(metrics);
   },
   quitApp: (): Promise<void> => {
     if (typeof ns.quitApp === 'function') return ns.quitApp();

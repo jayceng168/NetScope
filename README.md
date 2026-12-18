@@ -14,7 +14,7 @@
 - **风险操作记录**：记录本机所有程序的风险操作（可疑命令行、开机自启项、系统服务变更），可按级别/类别筛选。
 - **实时监控**：采集服务状态、ETW 捕获统计、硬件传感器状态、网络出口与实时应用速率。
 - **概览运行状态**：运行状态卡实时显示 CPU、GPU、内存占用比例（百分比 + 进度条，约每秒刷新），CPU 用 GetSystemTimes、内存用 GlobalMemoryStatusEx 与任务管理器同口径，内存同时显示已用 / 总量；概览另显示「今日总流量」卡片。
-- **悬浮窗**：侧边栏独立功能页（与概览同级）。可在桌面或任务栏显示实时状态小窗，7 项指标可选（CPU 占用、内存占用、GPU 占用、实时功耗、实时流量、今日总流量、今日总功耗）；支持 3 种样式、6 种预设颜色和自定义主题色，可单独设置背景颜色、背景透明度、每种显示信息的颜色、字体大小与背景宽度/高度；支持 3 种显示样式（单行 / 分块 / 双行）与「占用率变色」（6 套预设 + 自定义三档颜色与阈值）。「任务栏内」模式为任务栏同级固定嵌入（SetParent 到 Windows 任务栏），不是悬浮在任务栏上方；可拖动位置并锁定。
+- **悬浮窗**：侧边栏独立功能页（与概览同级）。v1.2.0 悬浮窗大改：选中的 7 项指标（CPU 占用、内存占用、GPU 占用、实时功耗、实时流量、今日总流量、今日总功耗）同屏常驻、不再分页轮播；提供单行 / 分块 / 双行 / 垂直游戏 OSD / 紧凑矩阵 / 历史微曲线仪表 6 种布局、多套游戏 HUD 风格预设与自定义配色。桌面悬浮窗支持直接拖四边和四角调整大小（悬停显示手柄与方向光标，双击恢复自动）、拖动移动与锁定；任务栏内模式由 taskbar-helper 原生嵌入 Windows 任务栏（SetParent 到 Shell_TrayWnd），支持自动 / 靠左 / 靠右 / 自定义位置并可直接拖动，自动避开任务栏已有图标，空间不足时明确提示并回退到桌面，另有 470×40、470×32 的紧凑任务栏布局。设置页提供实时预览、六布局缩略选择与完整自定义项。
 - **数据管理**：数据目录可更改并一键恢复默认；可清空历史数据、重启采集服务。
 - **其他**：系统托盘、开机自启动、静默后台运行、浅色 / 深色主题。
 
@@ -22,12 +22,12 @@
 
 从 GitHub Releases 下载安装包：
 
-https://github.com/jayceng168/NetScope/releases/tag/v1.1.2
+https://github.com/jayceng168/NetScope/releases/tag/v1.2.0
 
 或直接运行本地构建输出：
 
 ```
-release\NetScope-1.1.2-setup.exe
+release-1.2.0\NetScope-1.2.0-setup.exe
 ```
 
 安装程序为每用户安装，可选择安装目录，并创建桌面与开始菜单快捷方式。采集服务需要管理员权限，启动时如弹出 UAC 请选择「是」。
@@ -40,7 +40,7 @@ npm run build
 npx electron .
 ```
 
-重新编译采集服务：`npm run capture:build`。打包：`npm run dist`（输出 `release\NetScope-1.1.2-setup.exe`）。
+v1.2.0 的独立打包：依次运行 `npm run build` → `npm run capture:build` → `npm run taskbar:build` → `npx electron-builder --win --x64 --config.directories.output=release-1.2.0`，输出 `release-1.2.0\NetScope-1.2.0-setup.exe`（`package.json` 的默认 `build.directories.output` 仍是 `release`，不要直接用 `npm run dist`，以免覆盖正在使用的旧版目录；本次未改动 `release/` 或 `release-1.1.3/`）。C# 组件需 .NET 10 SDK。也可单独重建：`npm run capture:build`（采集服务）、`npm run taskbar:build`（任务栏辅助程序）。
 
 ## 数据存储
 
@@ -80,4 +80,4 @@ A：不是。传感器能读到的组件标注为「实测」，其余为「估�
 
 MIT License。
 
-验证记录：`docs/VERIFICATION-V1.1.2.md`
+验证记录：`docs/VERIFICATION-V1.2.0.md`

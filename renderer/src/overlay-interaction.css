@@ -1,0 +1,112 @@
+/* ==========================================================================
+   NetScope v1.2 — 悬浮窗直接操纵层（仅 renderer/overlay.html 入口引入）
+   不进入设置页预览：只有 overlay.tsx import 本文件。
+   ========================================================================== */
+
+.ov-shell {
+  position: relative;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* 旧版 .ov-root 的 -webkit-app-region: drag 会吞掉 pointer 事件，且锁定/任务栏下无法
+   精细控制。悬浮窗入口一律改由 JS 手势接管（移动、边角缩放、任务栏水平拖）。 */
+.ov-shell .ov-root {
+  -webkit-app-region: no-drag;
+}
+
+/* .ov-root 是 inline-flex，默认基线对齐会让整块在行盒里下沉（实测 3.8px）。
+   任务栏固定槽位下这会令第二排 bottom 39.8 超出 38px 视口；按顶对齐消除这份行盒留白。 */
+.ov-shell > .ov-root {
+  vertical-align: top;
+}
+
+/* ----- 8 个边角命中区：始终在 DOM，只对「浮窗 + 解锁」可交互、可命中 ----- */
+
+.ov-resize-handle {
+  position: absolute;
+  z-index: 40;
+  pointer-events: none;
+  /* 小窗（36px 高）也要给边中段留出可拖空间：角尺寸 16px 封顶、随窗高 22vh 收缩。
+     最小 8px：120×36 时上/下角各 8px，左右边仍有 20px 中段可抓，且四角保持正方。 */
+  --ov-corner-size: clamp(8px, 22vh, 16px);
+  /* 非全透明底色：Win32 分层窗口里 alpha=0 的像素可能穿透吃不到 pointerdown。
+     1% 黑肉眼不可见，但保证未 hover 的手柄命中区也是「有像素」的。 */
+  background-color: rgba(0, 0, 0, 0.01);
+  transition: background-color 120ms ease;
+}
+
+.ov-shell[data-ov-interactive='true'][data-ov-mode='float'] .ov-resize-handle {
+  pointer-events: auto;
+}
+
+/* 悬停整个浮窗才显出全部手柄（常驻不遮挡内容）：只隐藏装饰，不隐藏命中层 */
+.ov-resize-handle::before { opacity: 0; transition: opacity 120ms ease; }
+.ov-shell[data-ov-interactive='true'][data-ov-mode='float']:hover .ov-resize-handle::before { opacity: 1; }
+
+/* 四条边：8 CSS px 厚、两端让给角（角覆盖重叠区）；左右边的端点随角缩，小窗仍有中段 */
+.ov-resize-handle-n { top: 0; left: var(--ov-corner-size); right: var(--ov-corner-size); height: 8px; cursor: ns-resize; }
+.ov-resize-handle-s { bottom: 0; left: var(--ov-corner-size); right: var(--ov-corner-size); height: 8px; cursor: ns-resize; }
+.ov-resize-handle-e { right: 0; top: var(--ov-corner-size); bottom: var(--ov-corner-size); width: 8px; cursor: ew-resize; }
+.ov-resize-handle-w { left: 0; top: var(--ov-corner-size); bottom: var(--ov-corner-size); width: 8px; cursor: ew-resize; }
+
+/* 四个角：16 × 16 CSS px 封顶，小窗随 22% 窗高收缩（min 8px） */
+.ov-resize-handle-ne { top: 0; right: 0; width: var(--ov-corner-size); height: var(--ov-corner-size); cursor: nesw-resize; }
+.ov-resize-handle-nw { top: 0; left: 0; width: var(--ov-corner-size); height: var(--ov-corner-size); cursor: nwse-resize; }
+.ov-resize-handle-se { bottom: 0; right: 0; width: var(--ov-corner-size); height: var(--ov-corner-size); cursor: nwse-resize; }
+.ov-resize-handle-sw { bottom: 0; left: 0; width: var(--ov-corner-size); height: var(--ov-corner-size); cursor: nesw-resize; }
+
+/* 悬停可见的手柄示意：四角 L 形括号 + 边中点小药丸（用配置的强调色） */
+
+.ov-resize-handle-nw::before,
+.ov-resize-handle-ne::before,
+.ov-resize-handle-se::before,
+.ov-resize-handle-sw::before {
+  content: '';
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border: 0 solid var(--ov-interact-accent, #38bdf8);
+  box-sizing: border-box;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.35));
+}
+.ov-resize-handle-nw::before { top: 2px; left: 2px; border-top-width: 2px; border-left-width: 2px; border-top-left-radius: 4px; }
+.ov-resize-handle-ne::before { top: 2px; right: 2px; border-top-width: 2px; border-right-width: 2px; border-top-right-radius: 4px; }
+.ov-resize-handle-se::before { bottom: 2px; right: 2px; border-bottom-width: 2px; border-right-width: 2px; border-bottom-right-radius: 4px; }
+.ov-resize-handle-sw::before { bottom: 2px; left: 2px; border-bottom-width: 2px; border-left-width: 2px; border-bottom-left-radius: 4px; }
+
+.ov-resize-handle-n::before,
+.ov-resize-handle-s::before,
+.ov-resize-handle-e::before,
+.ov-resize-handle-w::before {
+  content: '';
+  position: absolute;
+  border-radius: 999px;
+  background: var(--ov-interact-accent, #38bdf8);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.35);
+}
+.ov-resize-handle-n::before { left: 50%; top: 2px; width: 26px; height: 3px; transform: translateX(-50%); }
+.ov-resize-handle-s::before { left: 50%; bottom: 2px; width: 26px; height: 3px; transform: translateX(-50%); }
+.ov-resize-handle-e::before { top: 50%; right: 2px; width: 3px; height: 26px; transform: translateY(-50%); }
+.ov-resize-handle-w::before { top: 50%; left: 2px; width: 3px; height: 26px; transform: translateY(-50%); }
+
+/* 悬停时的一圈提示边（不遮挡点击：pointer-events none） */
+.ov-shell[data-ov-interactive='true'][data-ov-mode='float']:hover::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--ov-interact-accent, #38bdf8);
+  border-radius: 14px;
+  opacity: 0.55;
+  pointer-events: none;
+  z-index: 20;
+}
+
+/* ----- 方向光标：内容区抓取移动 / 任务栏左右拖动 / 锁定还原默认 ----- */
+
+.ov-shell[data-ov-interactive='true'][data-ov-mode='float'] { cursor: grab; }
+.ov-shell[data-ov-interactive='true'][data-ov-mode='float'][data-ov-gesture='moving'] { cursor: grabbing; }
+.ov-shell[data-ov-interactive='true'][data-ov-mode='taskbar'] { cursor: ew-resize; }
+.ov-shell[data-ov-locked='true'],
+.ov-shell[data-ov-locked='true'] * { cursor: default !important; }

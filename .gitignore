@@ -3,6 +3,8 @@ node_modules/
 dist/
 dist-electron/
 release/
+release-1.1.3/
+release-1.2.0/
 probe/
 .agent-teams/
 
@@ -10,6 +12,9 @@ probe/
 capture/**/bin/
 capture/**/obj/
 capture/publish/
+electron/native/**/bin/
+electron/native/**/obj/
+electron/native/**/publish/
 
 # Local logs and temp files
 *.log
