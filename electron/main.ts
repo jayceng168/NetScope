@@ -360,13 +360,38 @@ function overlayUsesFloatingWindow(): boolean {
   return settings.overlay.mode === 'float' || overlayHost.taskbarStatus === 'failed';
 }
 
+let taskbarEditTimer: ReturnType<typeof setTimeout> | null = null;
+
+function finishTaskbarEdit(): void {
+  if (!taskbarEditTimer) return;
+  clearTimeout(taskbarEditTimer);
+  taskbarEditTimer = null;
+  if (overlayWindow) applyOverlayWindowInteraction(overlayWindow);
+}
+
+function allowTaskbarDrag(): boolean {
+  const win = overlayWindow;
+  if (!win || win.isDestroyed() || !settings.overlay.enabled || settings.overlay.locked ||
+      settings.overlay.mode !== 'taskbar' || overlayHost.taskbarStatus !== 'embedded') return false;
+  if (taskbarEditTimer) clearTimeout(taskbarEditTimer);
+  taskbarEditTimer = setTimeout(() => {
+    if (overlayTaskbarGesture || overlayTaskbarGestureStarting) overlayCancelInteractions();
+    finishTaskbarEdit();
+  }, 15000);
+  applyOverlayWindowInteraction(win);
+  return true;
+}
+
 function applyOverlayWindowInteraction(win: BrowserWindow, floatingLayout = overlayUsesFloatingWindow()): void {
   if (!win || win.isDestroyed()) return;
-  const clickThrough = floatingLayout && settings.overlay.locked;
+  if ((floatingLayout || settings.overlay.locked) && taskbarEditTimer) {
+    clearTimeout(taskbarEditTimer);
+    taskbarEditTimer = null;
+  }
+  const clickThrough = settings.overlay.locked || (!floatingLayout && !taskbarEditTimer);
   try {
-    // A locked fixed overlay is informational. Let the application below it
-    // receive mouse input; unlocking from the settings page restores input.
-    win.setIgnoreMouseEvents(clickThrough, { forward: true });
+    // Let Windows route both buttons directly to Explorer or the underlying app.
+    win.setIgnoreMouseEvents(clickThrough);
   } catch {
     /* ignore transient window teardown */
   }
@@ -821,6 +846,7 @@ async function overlayStartTaskbarGesture(req: Record<string, unknown>): Promise
     // 任务栏嵌入失败后已回退成普通桌面窗口：按桌面移动处理（renderer 仍会发 taskbar-drag-*）。
     return overlayStartFloatGesture('move', req);
   }
+  if (!taskbarEditTimer) return overlayInteractionOutcome(false, '请先在悬浮窗设置中临时开启拖动');
   const point = overlayRequestPoint(req);
   if (!point) return overlayInteractionOutcome(false, '无法读取光标位置');
   let handle: Buffer;
@@ -956,6 +982,7 @@ async function overlayEndTaskbarGesture(commit: boolean): Promise<OverlayInterac
     return overlayInteractionOutcome(true);
   }
   g.ending = true;
+  finishTaskbarEdit();
   if (!commit) g.cancelRequested = true;
   overlayStopTaskbarGestureTimer(g);
   try {
@@ -1632,6 +1659,7 @@ function applyFloatBounds(win: BrowserWindow, b: OverlayRect): void {
 }
 
 function destroyOverlayWindow(): void {
+  finishTaskbarEdit();
   stopOverlayTicker();
   if (overlayTaskbarRecoveryTimer) {
     clearTimeout(overlayTaskbarRecoveryTimer);
@@ -2232,6 +2260,8 @@ function registerIpc(): void {
     if (!overlayWindow || overlayWindow.isDestroyed() || event.sender !== overlayWindow.webContents) return;
     overlayApplyReportedMetrics(metrics);
   });
+  ipcMain.handle('overlay:allowTaskbarDrag', (event) =>
+    event.sender === mainWindow?.webContents && allowTaskbarDrag());
   ipcMain.handle('overlay:interact', async (event, req: unknown) => {
     if (!overlayWindow || overlayWindow.isDestroyed() || event.sender !== overlayWindow.webContents) {
       return { ok: false, error: '无权限', rect: null, status: currentOverlayStatus() };

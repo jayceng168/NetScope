@@ -22,6 +22,7 @@ const api = {
   saveTrafficLimits: (rules: unknown) => ipcRenderer.invoke('limits:save', rules),
   getOverlayState: () => ipcRenderer.invoke('overlay:getState'),
   getOverlayStatus: () => ipcRenderer.invoke('overlay:getStatus'),
+  allowTaskbarDrag: () => ipcRenderer.invoke('overlay:allowTaskbarDrag'),
   updateOverlay: (patch: unknown) => ipcRenderer.invoke('overlay:update', patch),
   reportOverlaySize: (w: number, h: number) => ipcRenderer.send('overlay:resize', w, h),
   overlayInteract: (req: unknown) => ipcRenderer.invoke('overlay:interact', req),

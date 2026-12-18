@@ -60,6 +60,7 @@ export interface VergeApi {
   saveTrafficLimits(rules: TrafficLimitRule[]): Promise<TrafficLimitState>;
   getOverlayState(): Promise<OverlayState>;
   updateOverlay(patch: Partial<OverlaySettings>): Promise<OverlaySettings>;
+  allowTaskbarDrag(): Promise<boolean>;
   /** 可选：旧版 preload 没有这个通道（由 api 包装层守卫） */
   getOverlayStatus?(): Promise<OverlayStatus>;
   onOverlayStatus?(cb: (status: OverlayStatus) => void): () => void;
@@ -126,6 +127,7 @@ export const api: VergeApi = {
     if (typeof ns.getOverlayStatus === 'function') return ns.getOverlayStatus();
     return Promise.reject(new Error('当前版本主进程尚未提供 getOverlayStatus 接口'));
   },
+  allowTaskbarDrag: (): Promise<boolean> => ns.allowTaskbarDrag?.() ?? Promise.resolve(false),
   onOverlayStatus: (cb: (status: OverlayStatus) => void): (() => void) => {
     if (typeof ns.onOverlayStatus === 'function') return ns.onOverlayStatus(cb);
     return () => undefined;

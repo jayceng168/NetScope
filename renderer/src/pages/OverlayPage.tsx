@@ -1028,7 +1028,7 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
                 <SlidersHorizontal size={15} />
                 <span>
                   <strong>任务栏内</strong>
-                  <small>嵌入任务栏 · 可左右拖动</small>
+                  <small>嵌入任务栏 · 默认点击穿透</small>
                 </span>
                 <span className="op-radio-mark" aria-hidden="true">{overlay.mode === 'taskbar' ? <Check size={11} /> : null}</span>
               </button>
@@ -1654,7 +1654,7 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
               <div className="op-drag-hint" data-testid="overlay-drag-hint">
                 <span className="op-drag-hint-icon" aria-hidden="true"><Move size={15} /></span>
                 <span>
-                  解锁后拖动边缘或四角调节大小，双击恢复自动；拖动内容可移动，锁定后不可拖动；任务栏模式下左右拖动调整位置。
+                  {isTaskbar ? '任务栏默认放行左键和右键。解锁后可在下方临时开启拖动。' : '解锁后拖动内容可移动，拖动边缘或四角可缩放，双击恢复自动尺寸。锁定后点击会穿透到下方应用。'}
                 </span>
               </div>
 
@@ -1686,6 +1686,14 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
 
               <div className="op-subblock-divider"><span>任务栏位置</span><i /></div>
               <div className="op-taskbar-box" data-testid="overlay-taskbar-position">
+                {isTaskbar && <div className="op-slider-head">
+                  <span className="op-hint">拖动结束或 15 秒后自动恢复点击穿透</span>
+                  <button type="button" className="op-taskbar-choice" disabled={overlay.locked || !liveStatus?.embedded}
+                    onClick={async () => {
+                      const ok = await api.allowTaskbarDrag().catch(() => false);
+                      toast(ok ? '请在 15 秒内左右拖动任务栏信息栏' : '请确认信息栏已嵌入任务栏并解锁', ok ? 'info' : 'err');
+                    }}>{overlay.locked ? '位置已锁定' : '临时开启拖动'}</button>
+                </div>}
                 <div className="op-taskbar-choices" role="radiogroup" aria-label="任务栏位置">
                   {([
                     ['auto', '自动', '找最合适空位'],
