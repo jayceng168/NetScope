@@ -90,7 +90,7 @@ internal static class TaskbarGeometry
     /// <param name="anchor">optional rect of the application-icon list (MSTaskSwWClass);
     /// used to prefer the gap immediately to its trailing edge.</param>
     public static LayoutResult Compute(Box tray, IReadOnlyList<Box> obstacles, int desiredWidth, int desiredHeight, double dpiScale, TaskbarEdge edge, Box anchor = default,
-        int minWidth = 0, int minHeight = 0, TaskbarPlacement? placement = null, int? absoluteTargetLeft = null)
+        int minWidth = 0, int minHeight = 0, TaskbarPlacement? placement = null, int? absoluteTargetLeft = null, int? preferredGapAnchor = null)
     {
         if (tray.IsEmpty) return new LayoutResult(false, default, "taskbar rect is empty", "none", "invalid-placement");
         if (desiredWidth <= 0 || desiredHeight <= 0)
@@ -198,18 +198,37 @@ internal static class TaskbarGeometry
         }
         else if (mode == "left") { chosen = 0; slot = "left-most-gap"; }
         else if (mode == "right") { chosen = candidates.Count - 1; slot = "right-most-gap"; }
-        else // custom: nearest legal left edge in ANY usable gap (may jump over an obstacle)
+        else // custom: keep the current drag gap when one was supplied; otherwise use the saved target.
         {
-            long span = Math.Max(0, bandEnd - bandStart - wantW);
-            long target = absoluteTargetLeft.HasValue ? absoluteTargetLeft.Value : bandStart + (long)Math.Round(ratio * span) + offset;
-            long bestDist = long.MaxValue;
-            for (int i = 0; i < candidates.Count; i++)
+            if (preferredGapAnchor.HasValue)
             {
-                var c = candidates[i];
-                int used = Math.Min(wantW, c.hi - c.lo);
-                long maxLeft = c.hi - used;
-                long d = target < c.lo ? c.lo - target : (target > maxLeft ? target - maxLeft : 0);
-                if (d < bestDist) { bestDist = d; chosen = i; }
+                int preferred = -1;
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    var c = candidates[i];
+                    if (preferredGapAnchor.Value >= c.lo && preferredGapAnchor.Value <= c.hi)
+                    {
+                        preferred = i;
+                        break;
+                    }
+                }
+                if (preferred < 0)
+                    return new LayoutResult(false, default, "fixed taskbar anchor has no usable gap", "none", "no-space");
+                chosen = preferred;
+            }
+            else
+            {
+                long span = Math.Max(0, bandEnd - bandStart - wantW);
+                long target = absoluteTargetLeft.HasValue ? absoluteTargetLeft.Value : bandStart + (long)Math.Round(ratio * span) + offset;
+                long bestDist = long.MaxValue;
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    var c = candidates[i];
+                    int used = Math.Min(wantW, c.hi - c.lo);
+                    long maxLeft = c.hi - used;
+                    long d = target < c.lo ? c.lo - target : (target > maxLeft ? target - maxLeft : 0);
+                    if (d < bestDist) { bestDist = d; chosen = i; }
+                }
             }
             slot = "custom-gap";
         }
@@ -257,10 +276,12 @@ internal static class TaskbarGeometry
     /// is a real obstacle. ReBarWindow32 is a full-band container around the task list:
     /// it must NOT be treated as an obstacle, but its children (MSTaskSwWClass etc.)
     /// are enumerated independently and DO become obstacles. Windows.UI.* composition
-    /// bridges also span the whole band and are not layout obstacles.
+    /// bridges also span the whole band and are not layout obstacles. Top-level
+    /// application windows never constrain taskbar layout, even when they overlap it.
     /// </summary>
-    public static bool IsObstacleCandidate(string className, Box rect, Box tray)
+    public static bool IsObstacleCandidate(string className, Box rect, Box tray, bool isTaskbarDescendant = true)
     {
+        if (!isTaskbarDescendant) return false;
         if (rect.IsEmpty) return false;
         if (className.StartsWith("Windows.UI.", StringComparison.Ordinal)) return false;
         if (className == "ReBarWindow32") return false;

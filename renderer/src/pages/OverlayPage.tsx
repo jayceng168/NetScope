@@ -46,6 +46,173 @@ interface Props {
   toast: (msg: string, tone?: 'ok' | 'err' | 'info') => void;
 }
 
+type OverlaySavePhase = 'idle' | 'saving' | 'saved' | 'error';
+
+interface OverlaySaveQueueObserver {
+  onPhase: (phase: OverlaySavePhase, error?: string) => void;
+  onSaved: (settings: OverlaySettings) => void;
+  onDraft?: (patch: Partial<OverlaySettings>) => void;
+  onFailure?: (message: string) => void;
+}
+
+interface OverlaySaveScheduler {
+  setTimeout: (callback: () => void, delay: number) => unknown;
+  clearTimeout: (handle: unknown) => void;
+}
+
+interface OverlaySaveQueue {
+  start: () => void;
+  edit: (patch: Partial<OverlaySettings>) => void;
+  retry: () => void;
+  dispose: () => void;
+  hasUnsaved: () => boolean;
+}
+
+let detachedOverlayDraft: Partial<OverlaySettings> | null = null;
+
+function mergeOverlayPatches(
+  older: Partial<OverlaySettings> | null,
+  newer: Partial<OverlaySettings> | null,
+): Partial<OverlaySettings> | null {
+  if (!older) return newer ? { ...newer } : null;
+  if (!newer) return { ...older };
+  return { ...older, ...newer };
+}
+
+/** The save queue is kept outside React so its ordering can be tested directly. */
+export function createOverlaySaveQueue(
+  save: (patch: Partial<OverlaySettings>) => Promise<OverlaySettings>,
+  observer: OverlaySaveQueueObserver,
+  scheduler: OverlaySaveScheduler = {
+    setTimeout: (callback, delay) => window.setTimeout(callback, delay),
+    clearTimeout: (handle) => window.clearTimeout(handle as number),
+  },
+): OverlaySaveQueue {
+  let pending: Partial<OverlaySettings> | null = null;
+  let failed: Partial<OverlaySettings> | null = null;
+  let failureMessage: string | null = null;
+  let busy = false;
+  let started = false;
+  let disposed = false;
+  let generation = 0;
+  let timer: unknown = null;
+
+  const emitPhase = (phase: OverlaySavePhase, error?: string): void => {
+    if (!disposed) observer.onPhase(phase, error);
+  };
+
+  const schedule = (delay: number): void => {
+    if (timer !== null) return;
+    timer = scheduler.setTimeout(() => {
+      timer = null;
+      void flush();
+    }, delay);
+  };
+
+  const flush = async (): Promise<void> => {
+    if (busy) return;
+    const patch = mergeOverlayPatches(failed, pending);
+    if (!patch) return;
+    failed = null;
+    pending = null;
+    failureMessage = null;
+    busy = true;
+    const requestGeneration = generation;
+    emitPhase('saving');
+    try {
+      const next = await save(patch);
+      if (!disposed && requestGeneration === generation && !pending) observer.onSaved(next);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (pending) {
+        // The failed snapshot is older; newer edits win for overlapping keys.
+        pending = mergeOverlayPatches(patch, pending);
+        failureMessage = message;
+      } else {
+        failed = mergeOverlayPatches(patch, failed);
+        failureMessage = message;
+      }
+    } finally {
+      busy = false;
+      if (disposed) {
+        if (pending) {
+          schedule(0);
+        } else if (failed) {
+          detachedOverlayDraft = mergeOverlayPatches(detachedOverlayDraft, failed);
+          failed = null;
+        }
+        return;
+      }
+      if (pending) {
+        emitPhase('saving');
+        if (timer !== null) {
+          scheduler.clearTimeout(timer);
+          timer = null;
+        }
+        schedule(0);
+      } else if (failed) {
+        const message = failureMessage ?? '保存失败';
+        emitPhase('error', message);
+        observer.onFailure?.(message);
+      } else {
+        failureMessage = null;
+        emitPhase('saved');
+      }
+    }
+  };
+
+  return {
+    start: () => {
+      if (started && !disposed) return;
+      started = true;
+      // React StrictMode replays effect setup/cleanup in development. Re-arm
+      // this queue when the same committed component is attached again.
+      disposed = false;
+      pending = mergeOverlayPatches(detachedOverlayDraft, pending);
+      detachedOverlayDraft = null;
+      if (pending) {
+        observer.onDraft?.(pending);
+        emitPhase('saving');
+        void flush();
+      }
+    },
+    edit: (patch) => {
+      if (disposed || !patch || Object.keys(patch).length === 0) return;
+      pending = mergeOverlayPatches(failed, pending);
+      failed = null;
+      pending = mergeOverlayPatches(pending, patch);
+      failureMessage = null;
+      generation++;
+      emitPhase('saving');
+      if (timer === null) schedule(160);
+    },
+    retry: () => {
+      if (disposed || !failed) return;
+      pending = mergeOverlayPatches(failed, pending);
+      failed = null;
+      failureMessage = null;
+      if (timer !== null) {
+        scheduler.clearTimeout(timer);
+        timer = null;
+      }
+      emitPhase('saving');
+      void flush();
+    },
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      if (timer !== null) {
+        scheduler.clearTimeout(timer);
+        timer = null;
+      }
+      pending = mergeOverlayPatches(failed, pending);
+      failed = null;
+      if (pending && !busy) void flush();
+    },
+    hasUnsaved: () => busy || Boolean(pending) || Boolean(failed),
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* 选项常量                                                            */
 /* ------------------------------------------------------------------ */
@@ -435,84 +602,56 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
   const callbacksRef = React.useRef({ onSettingsChanged, toast });
   callbacksRef.current = { onSettingsChanged, toast };
 
-  const [savePhase, setSavePhase] = React.useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [savePhase, setSavePhase] = React.useState<OverlaySavePhase>('idle');
   const [saveError, setSaveError] = React.useState<string | null>(null);
-  const pendingRef = React.useRef<Partial<OverlaySettings> | null>(null);
-  const failedRef = React.useRef<Partial<OverlaySettings> | null>(null);
-  const busyRef = React.useRef(false);
-  const timerRef = React.useRef<number | null>(null);
-
-  const flush = async (): Promise<void> => {
-    if (busyRef.current) return;
-    const patch = pendingRef.current;
-    if (!patch) return;
-    pendingRef.current = null;
-    busyRef.current = true;
-    setSavePhase('saving');
-    try {
-      const next = await api.updateOverlay(patch);
-      localRef.current = next;
-      setLocal(next);
-      settingsRef.current = { ...settingsRef.current, overlay: next };
-      callbacksRef.current.onSettingsChanged(settingsRef.current);
-      setSaveError(null);
-      setSavePhase('saved');
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      failedRef.current = patch;
-      setSaveError(message);
-      setSavePhase('error');
-      callbacksRef.current.toast(`保存失败：${message}`, 'err');
-    } finally {
-      busyRef.current = false;
-      if (pendingRef.current) {
-        window.setTimeout(() => {
-          void flushRef.current();
-        }, 0);
-      }
-    }
-  };
-  const flushRef = React.useRef(flush);
-  flushRef.current = flush;
+  const mountedRef = React.useRef(false);
+  const queueRef = React.useRef<OverlaySaveQueue | null>(null);
+  if (!queueRef.current) {
+    queueRef.current = createOverlaySaveQueue(
+      (patch) => api.updateOverlay(patch),
+      {
+        onPhase: (phase, error) => {
+          if (!mountedRef.current) return;
+          setSaveError(error ?? null);
+          setSavePhase(phase);
+        },
+        onSaved: (next) => {
+          if (!mountedRef.current) return;
+          localRef.current = next;
+          setLocal(next);
+          settingsRef.current = { ...settingsRef.current, overlay: next };
+          callbacksRef.current.onSettingsChanged(settingsRef.current);
+        },
+        onDraft: (patch) => {
+          if (!mountedRef.current) return;
+          const next = { ...localRef.current, ...patch };
+          localRef.current = next;
+          setLocal(next);
+        },
+        onFailure: (message) => {
+          if (mountedRef.current) callbacksRef.current.toast(`保存失败：${message}`, 'err');
+        },
+      },
+    );
+  }
 
   const edit = (updater: (prev: OverlaySettings) => Partial<OverlaySettings>): void => {
     const prev = localRef.current;
     const patch = updater(prev);
     if (!patch || Object.keys(patch).length === 0) return;
-    if (failedRef.current) {
-      pendingRef.current = { ...failedRef.current, ...(pendingRef.current || {}) };
-      failedRef.current = null;
-    }
     const next = { ...prev, ...patch };
     localRef.current = next;
     setLocal(next);
-    pendingRef.current = { ...(pendingRef.current || {}), ...patch };
-    setSaveError(null);
-    setSavePhase('saving');
-    if (timerRef.current === null) {
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        void flushRef.current();
-      }, 160);
-    }
+    queueRef.current?.edit(patch);
   };
 
   const retrySave = (): void => {
-    if (!failedRef.current) return;
-    pendingRef.current = { ...failedRef.current, ...(pendingRef.current || {}) };
-    failedRef.current = null;
-    setSaveError(null);
-    setSavePhase('saving');
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    void flushRef.current();
+    queueRef.current?.retry();
   };
 
   /* 外部 settings 变化（其它页面/主进程广播）时同步草稿。自己保存时引用相同，不会抖动。 */
   React.useEffect(() => {
-    if (busyRef.current || pendingRef.current) return;
+    if (queueRef.current?.hasUnsaved()) return;
     if (localRef.current === settings.overlay) return;
     localRef.current = settings.overlay;
     setLocal(settings.overlay);
@@ -525,9 +664,10 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
     try {
       if (typeof api.onSettingsChanged === 'function') {
         off = api.onSettingsChanged((next) => {
+          if (!mountedRef.current) return;
           const incoming = next?.overlay;
           if (!incoming) return;
-          if (busyRef.current || pendingRef.current) return;
+          if (queueRef.current?.hasUnsaved()) return;
           if (localRef.current === incoming) return;
           localRef.current = incoming;
           setLocal(incoming);
@@ -542,8 +682,11 @@ export default function OverlayPage({ settings, onSettingsChanged, toast }: Prop
   }, []);
 
   React.useEffect(() => {
+    mountedRef.current = true;
+    queueRef.current?.start();
     return () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      mountedRef.current = false;
+      queueRef.current?.dispose();
     };
   }, []);
 

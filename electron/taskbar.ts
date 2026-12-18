@@ -137,6 +137,7 @@ export function resolveTaskbarHelperPath(): string {
 // ---------------------------------------------------------------------------
 
 const states = new Map<string, TaskbarEmbedState>();
+const lastEventSeq = new Map<string, number>();
 const listeners = new Set<TaskbarStateListener>();
 
 function sameState(a: TaskbarEmbedState | undefined, b: TaskbarEmbedState): boolean {
@@ -358,7 +359,19 @@ function handleLine(session: HelperSession, line: string): void {
   if (rec.event === 'state') {
     const st = parseState(rec.state);
     const hv = rec.handle;
-    if (st && (typeof hv === 'string' || typeof hv === 'number')) recordState(String(hv), st, true);
+    const seq = parseNumber(rec.seq);
+    if (st && (typeof hv === 'string' || typeof hv === 'number')) {
+      const key = String(hv);
+      // The helper emits watcher events from a separate timer. Ignore a late
+      // line from the previous layout so it cannot roll the main process back
+      // to detached/failed after a newer embedded event.
+      if (seq !== undefined) {
+        const previous = lastEventSeq.get(key) ?? 0;
+        if (seq <= previous) return;
+        lastEventSeq.set(key, seq);
+      }
+      recordState(key, st, true);
+    }
     return;
   }
   if (typeof rec.id === 'number') {
@@ -474,6 +487,10 @@ async function ensureSession(helperPathOverride?: string): Promise<HelperSession
   if (!existsSync(exePath)) {
     throw new Error(`taskbar helper not found: ${exePath} (run npm run taskbar:build)`);
   }
+  // The helper sequence counter is process-local and starts at 1. A restarted
+  // helper must be allowed to emit its new sequence range; retaining the old
+  // per-HWND high-water marks would discard every post-restart state event.
+  lastEventSeq.clear();
   const session = createSession(exePath);
   activeSession = session;
   try {

@@ -136,19 +136,19 @@ internal static class SelfTest
         Check("case10 real 150% slot ok", r10.Ok && r10.Rect.Left == 2259 && r10.Rect.Width == 630, r10.ToString());
         Check("case10 no overlap", r10.Ok && r10.Rect.Left >= 2250 && r10.Rect.Right <= 3336, r10.ToString());
 
-        // --- Case 11: a legacy NetScope window occupies the after-tasklist gap. It must be an
+        // --- Case 11: a real taskbar child occupies the after-tasklist gap. It must be an
         // obstacle, and the picker must use the complete free gap on the OTHER side (not shrink
-        // the overlay into a 258px sliver beside the old window). ---
+        // the overlay into a 258px sliver beside the child). ---
         var obs11 = new List<Box>
         {
             new(1788, 2088, 2250, 2160),  // MSTaskSwWClass
             new(3258, 2088, 3840, 2160),  // TrayNotifyWnd
-            new(2526, 2095, 3246, 2155),  // legacy NetScope window, physical px
+            new(2526, 2095, 3246, 2155),  // taskbar child panel, physical px
         };
         var r11 = TaskbarGeometry.Compute(realTray, obs11, 705, 48, 1.5, TaskbarEdge.Bottom, new Box(1788, 2088, 2250, 2160));
-        Check("case11 old window obstacle -> other-side complete gap",
+        Check("case11 taskbar child obstacle -> other-side complete gap",
             r11.Ok && r11.Rect.Width == 705 && r11.Rect.Right <= 1788 && r11.Slot != "after-tasklist", r11.ToString());
-        Check("case11 no overlap with old window or icons",
+        Check("case11 no overlap with taskbar child or icons",
             r11.Ok && (r11.Rect.Right <= 2526 || r11.Rect.Left >= 3246) && r11.Rect.Left >= 0, r11.ToString());
 
         // --- Case 12: v1.2 placement modes: left / right pick the first / last usable gap ---
@@ -197,6 +197,75 @@ internal static class SelfTest
         Check("case17 drag absolute target preserved", r17.Ok && r17.Rect.Left == 300 && r17.Placement.Mode == "custom", r17.ToString());
         var r17b = TaskbarGeometry.Compute(tray8, obs8, 100, 30, 1.0, TaskbarEdge.Bottom, new Box(100, 0, 200, 48), 0, 0, r17.Placement);
         Check("case17 drag placement round-trips", r17b.Ok && r17b.Rect.Left == 300, r17b.ToString());
+
+        // --- Case 18: a drag near the notification area stays in its original gap.
+        // Without the preferred anchor the nearest-gap heuristic can teleport the
+        // overlay to the other side of an obstacle as soon as the pointer crosses it.
+        var r18 = TaskbarGeometry.Compute(tray8, obs8, 100, 30, 1.0, TaskbarEdge.Bottom, new Box(100, 0, 200, 48),
+            0, 0, new TaskbarPlacement("custom", 0.5, 0), 1500, 394);
+        Check("case18 custom drag keeps original gap", r18.Ok && r18.Rect.Left == 394, r18.ToString());
+
+        // --- Case 19: source isolation. The same visible rect constrains layout only
+        // when it belongs to a taskbar descendant, regardless of its window class.
+        var crossingWindowRects = new[]
+        {
+            new Box(2526, 1900, 3246, 2088), // just above the taskbar
+            new Box(2526, 2087, 3246, 2155), // overlaps the band by one pixel
+            new Box(2526, 2095, 3246, 2155), // overlaps the preferred gap
+            new Box(2100, 2095, 2820, 2155), // crosses the icon-list boundary
+        };
+        foreach (var externalRect in crossingWindowRects)
+        {
+            bool externalAccepted = TaskbarGeometry.IsObstacleCandidate("Chrome_WidgetWin_1", externalRect, realTray, isTaskbarDescendant: false);
+            Check("case19 top-level application is not an obstacle " + externalRect, !externalAccepted);
+            var filtered = new List<Box>(realObs);
+            if (externalAccepted) filtered.Add(externalRect);
+            var auto = TaskbarGeometry.Compute(realTray, filtered, 630, 51, 1.5, TaskbarEdge.Bottom, new Box(1788, 2088, 2250, 2160));
+            Check("case19 external movement keeps auto slot " + externalRect, auto.Ok && auto.Rect == r10.Rect, auto.ToString());
+            var customPlacement = new TaskbarPlacement("custom", 0.75, 0);
+            var customBefore = TaskbarGeometry.Compute(realTray, realObs, 630, 51, 1.5, TaskbarEdge.Bottom, default, 0, 0, customPlacement);
+            var customAfter = TaskbarGeometry.Compute(realTray, filtered, 630, 51, 1.5, TaskbarEdge.Bottom, default, 0, 0, customPlacement);
+            Check("case19 external movement keeps custom slot " + externalRect,
+                customBefore.Ok && customAfter.Ok && customAfter.Rect == customBefore.Rect, customAfter.ToString());
+        }
+        var taskbarPanel = crossingWindowRects[2];
+        Check("case19 same rect is a real taskbar-child obstacle",
+            TaskbarGeometry.IsObstacleCandidate("Chrome_WidgetWin_1", taskbarPanel, realTray, isTaskbarDescendant: true));
+        Check("case19 task-list class cannot turn top-level app into obstacle",
+            !TaskbarGeometry.IsObstacleCandidate("MSTaskSwWClass", taskbarPanel, realTray, isTaskbarDescendant: false));
+
+        // --- Case 20: real taskbar button growth still changes a saved custom slot
+        // and keeps the overlay outside the new button interval.
+        var custom20 = new TaskbarPlacement("custom", 300.0 / 1900, 0);
+        var before20 = TaskbarGeometry.Compute(tray8, obs8, 100, 30, 1.0, TaskbarEdge.Bottom, default, 0, 0, custom20);
+        var grownButtons = new Box(100, 0, 350, 48);
+        var changedChildren = new List<Box>(obs8);
+        if (TaskbarGeometry.IsObstacleCandidate("MSTaskSwWClass", grownButtons, tray8, isTaskbarDescendant: true)) changedChildren[0] = grownButtons;
+        var after20 = TaskbarGeometry.Compute(tray8, changedChildren, 100, 30, 1.0, TaskbarEdge.Bottom, default, 0, 0, custom20);
+        Check("case20 custom slot reacts to real taskbar-button growth", before20.Ok && after20.Ok && after20.Rect != before20.Rect, after20.ToString());
+        Check("case20 custom slot avoids grown taskbar buttons", after20.Ok && after20.Rect.Left >= grownButtons.Right && after20.Rect.Right <= 500, after20.ToString());
+
+        // --- Case 21: when the selected drag gap disappears, do not teleport to
+        // another candidate. The engine can retain the last verified embedded slot.
+        var blockedDragGap = new List<Box>(obs8) { new(200, 0, 500, 48) };
+        var blocked21 = TaskbarGeometry.Compute(tray8, blockedDragGap, 100, 30, 1.0, TaskbarEdge.Bottom, default,
+            0, 0, new TaskbarPlacement("custom", 0.5, 0), 1500, 394);
+        Check("case21 unavailable drag gap reports no-space without teleport", !blocked21.Ok && blocked21.ReasonCode == "no-space", blocked21.ToString());
+
+        // --- Case 22: the shared drag reset clears stale pointer/anchor state so
+        // it cannot constrain a later attachment.
+        var dragRecord = new EmbedRecord
+        {
+            Dragging = true,
+            DragGrabOffset = 25,
+            DragStartPlacement = new TaskbarPlacement("right", 0.5, 0),
+            DragTargetLeft = 1500,
+            DragGapAnchor = 394,
+        };
+        dragRecord.ClearDragState();
+        Check("case22 drag reset clears activity and transient coordinates",
+            !dragRecord.Dragging && dragRecord.DragGrabOffset == 0 && !dragRecord.DragTargetLeft.HasValue && !dragRecord.DragGapAnchor.HasValue);
+        Check("case22 drag reset clears cancel placement", dragRecord.DragStartPlacement == TaskbarPlacement.Default);
 
         Console.WriteLine($"\n{_pass} passed, {_fail} failed");
         return _fail == 0 ? 0 : 1;

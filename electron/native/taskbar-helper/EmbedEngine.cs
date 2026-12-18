@@ -71,6 +71,16 @@ internal sealed class EmbedRecord
     public int DragGrabOffset;
     public TaskbarPlacement DragStartPlacement = TaskbarPlacement.Default;
     public int? DragTargetLeft;        // transient: absolute pointer-derived left for this move only
+    public int? DragGapAnchor;         // fixed gap selected when the drag began; prevents side jumps
+
+    public void ClearDragState()
+    {
+        Dragging = false;
+        DragGrabOffset = 0;
+        DragStartPlacement = TaskbarPlacement.Default;
+        DragTargetLeft = null;
+        DragGapAnchor = null;
+    }
 }
 
 internal sealed class EmbedEngine : IDisposable
@@ -316,7 +326,7 @@ internal sealed class EmbedEngine : IDisposable
             return;
         }
         rec.Placement = attachPlacement;
-        rec.Dragging = false;
+        rec.ClearDragState();
 
         bool isReattach = rec.Status == EmbedStatus.Embedded || rec.Status == EmbedStatus.Embedding;
         var res = TryEmbed(rec, isReattach);
@@ -440,9 +450,11 @@ internal sealed class EmbedEngine : IDisposable
             }
             int x = ReadInt(o, "x", int.MinValue);
             if (x == int.MinValue) { Reply(id, false, "x is required"); return; }
+            rec.DragTargetLeft = null;
             rec.Dragging = true;
             rec.DragGrabOffset = x - rec.Rect.Left;
             rec.DragStartPlacement = string.IsNullOrEmpty(rec.Placement.Mode) ? TaskbarPlacement.Default : rec.Placement;
+            rec.DragGapAnchor = rec.Rect.Left;
             Reply(id, true, null, obj => FillState(obj, rec));
             return;
         }
@@ -456,8 +468,9 @@ internal sealed class EmbedEngine : IDisposable
             int x = ReadInt(o, "x", int.MinValue);
             if (x == int.MinValue) { Reply(id, false, "x is required"); return; }
             rec.DragTargetLeft = x - rec.DragGrabOffset;
-            var res = TryEmbed(rec, true);
-            rec.DragTargetLeft = null;
+            OpResult res;
+            try { res = TryEmbed(rec, true); }
+            finally { rec.DragTargetLeft = null; }
             if (res.ok) rec.Placement = rec.AppliedPlacement;
             Reply(id, res.ok, res.ok ? null : res.reason, obj =>
             {
@@ -470,11 +483,13 @@ internal sealed class EmbedEngine : IDisposable
         {
             bool commit = true;
             try { commit = o["commit"]?.GetValue<bool>() ?? true; } catch { }
-            if (!rec.Dragging) { Reply(id, true, null, obj => FillState(obj, rec)); return; }
-            rec.Dragging = false;
+            bool wasDragging = rec.Dragging;
+            var startPlacement = rec.DragStartPlacement;
+            rec.ClearDragState();
+            if (!wasDragging) { Reply(id, true, null, obj => FillState(obj, rec)); return; }
             if (!commit)
             {
-                rec.Placement = rec.DragStartPlacement;
+                rec.Placement = startPlacement;
                 var res = TryEmbed(rec, true);
                 Reply(id, res.ok, res.ok ? null : res.reason, obj => { FillState(obj, rec); if (!res.ok) obj["reasonCode"] = rec.ReasonCode; });
                 return;
@@ -565,7 +580,7 @@ internal sealed class EmbedEngine : IDisposable
             var b = new Box(r.Left, r.Top, r.Right, r.Bottom);
             if (b.IsEmpty) return true;
             var cls = Win.ClassName(h);
-            if (!TaskbarGeometry.IsObstacleCandidate(cls, b, trayBox)) return true;
+            if (!TaskbarGeometry.IsObstacleCandidate(cls, b, trayBox, isTaskbarDescendant: Win.IsChild(tray, h))) return true;
             if (cls == "MSTaskSwWClass" || cls == "MSTaskListWClass")
             {
                 // Prefer the visible task-switcher window over the hidden list alias.
@@ -575,24 +590,8 @@ internal sealed class EmbedEngine : IDisposable
             return true;
         }, IntPtr.Zero);
 
-        // Top-level windows that visibly occupy part of the taskbar band are also obstacles.
-        // E.g. a legacy NetScope floating window can sit over the band; covering it would
-        // hide part of the old UI and make hit-testing ambiguous. It is NOT a taskbar child.
-        Win.EnumWindows((h, _) =>
-        {
-            if (h == tray || h == exclude) return true;
-            if (!Win.IsWindowVisible(h)) return true;
-            if (Win.GetParent(h) != IntPtr.Zero) return true;
-            if (!Win.GetWindowRect(h, out var rr)) return true;
-            var ob = new Box(rr.Left, rr.Top, rr.Right, rr.Bottom);
-            if (ob.IsEmpty) return true;
-            if (ob.Right <= trayBox.Left || ob.Left >= trayBox.Right ||
-                ob.Bottom <= trayBox.Top || ob.Top >= trayBox.Bottom) return true;
-            if (!TaskbarGeometry.IsObstacleCandidate(Win.ClassName(h), ob, trayBox)) return true;
-            list.Add(ob);
-            return true;
-        }, IntPtr.Zero);
-
+        // Top-level applications do not participate in taskbar layout. Moving one
+        // over this band must not change the available gaps or move the overlay.
         anchor = anchorBox;
         return list;
     }
@@ -610,7 +609,7 @@ internal sealed class EmbedEngine : IDisposable
 
     /// <summary>Compute a slot for the overlay inside the given tray. Sizes are physical pixels; scale is only for geometry thresholds.</summary>
     private static bool ComputeSlot(IntPtr tray, int wantW, int wantH, IntPtr exclude,
-        int minWidth, int minHeight, TaskbarPlacement? placement, int? absoluteTargetLeft,
+        int minWidth, int minHeight, TaskbarPlacement? placement, int? absoluteTargetLeft, int? preferredGapAnchor,
         out Box slot, out uint dpi, out string reason, out string reasonCode, out TaskbarPlacement applied, out string slotName)
     {
         slot = default; dpi = 96; reason = ""; reasonCode = ""; applied = TaskbarPlacement.Default; slotName = "";
@@ -625,7 +624,7 @@ internal sealed class EmbedEngine : IDisposable
         int pw = Math.Max(1, wantW);
         int ph = Math.Max(1, wantH);
         var res = TaskbarGeometry.Compute(trayBox, obstacles, pw, ph, scale, edge, anchor,
-            minWidth, minHeight, placement, absoluteTargetLeft);
+            minWidth, minHeight, placement, absoluteTargetLeft, preferredGapAnchor);
         if (!res.Ok) { reason = res.Reason; reasonCode = res.ReasonCode; return false; }
         slot = res.Rect;
         reasonCode = res.ReasonCode;
@@ -641,6 +640,33 @@ internal sealed class EmbedEngine : IDisposable
         rec.FailCount++;
         rec.NextRetryTick = _clock.ElapsedMilliseconds + Math.Min(5000, 500 * Math.Min(10, Math.Max(1, rec.FailCount)));
         EmitState(rec, why);
+    }
+
+    // A live embedded window must stay visible while Explorer/DPI/obstacle
+    // measurements are temporarily inconsistent. Keep its current parent and
+    // slot, then let the watcher retry. Restoring the original top-level
+    // styles here made the Electron side see a failure and destroy/recreate
+    // the overlay on every small taskbar change.
+    private OpResult KeepEmbeddedForRetry(EmbedRecord rec, string reason, string reasonCode)
+    {
+        // A failed SetParent/SetWindowPos may already have changed the live window.
+        // Retain "embedded" only when the previous parent and slot still read back.
+        if (rec.TrayHwnd == IntPtr.Zero || !Win.IsWindow(rec.TrayHwnd) ||
+            rec.Rect.IsEmpty || !VerifyPlacement(rec, rec.TrayHwnd, rec.Rect))
+        {
+            if (rec.StyleSaved && Win.IsWindow(rec.Hwnd)) RestoreOriginal(rec);
+            rec.Rect = default;
+            rec.ReasonCode = reasonCode;
+            Fail(rec, reason, "layout-lost");
+            return new OpResult(false, reason);
+        }
+        rec.Status = EmbedStatus.Embedded;
+        rec.Reason = null;
+        rec.ReasonCode = reasonCode;
+        rec.FailCount++;
+        rec.NextRetryTick = _clock.ElapsedMilliseconds + Math.Min(5000, 500 * Math.Min(10, Math.Max(1, rec.FailCount)));
+        EmitState(rec, "layout-retry");
+        return new OpResult(false, reason);
     }
 
     /// <summary>The actual embedding attempt. All-or-nothing: on failure the window is restored.</summary>
@@ -664,16 +690,16 @@ internal sealed class EmbedEngine : IDisposable
         var tray = FindTaskbar();
         if (tray == IntPtr.Zero)
         {
-            if (wasEmbedded) RestoreOriginal(rec);
+            if (wasEmbedded) return KeepEmbeddedForRetry(rec, "taskbar not found (Explorer restarting?)", "taskbar-gone");
             rec.Rect = default;
             Fail(rec, "taskbar not found (Explorer restarting?)", "taskbar-gone");
             return new OpResult(false, rec.Reason!);
         }
 
-        if (!ComputeSlot(tray, rec.WantW, rec.WantH, rec.Hwnd, rec.MinWidth, rec.MinHeight, rec.Placement, rec.DragTargetLeft,
+        if (!ComputeSlot(tray, rec.WantW, rec.WantH, rec.Hwnd, rec.MinWidth, rec.MinHeight, rec.Placement, rec.DragTargetLeft, rec.DragGapAnchor,
                 out var slot, out var dpi, out var why, out var whyCode, out var applied, out var slotName))
         {
-            if (wasEmbedded) RestoreOriginal(rec);
+            if (wasEmbedded) return KeepEmbeddedForRetry(rec, why, whyCode);
             rec.Rect = default;
             rec.ReasonCode = whyCode;
             Fail(rec, why, "no-space");
@@ -693,6 +719,7 @@ internal sealed class EmbedEngine : IDisposable
 
         if (!ApplyEmbedding(rec, tray, slot, dpi, out var fail))
         {
+            if (wasEmbedded) return KeepEmbeddedForRetry(rec, fail, "attach-failed");
             RestoreOriginal(rec);
             rec.Rect = default;
             Fail(rec, fail, "attach-failed");
@@ -828,6 +855,7 @@ internal sealed class EmbedEngine : IDisposable
         reason = "";
         rec.Detaching = true;
         rec.Desired = false;
+        rec.ClearDragState();
         try
         {
             if (rec.StyleSaved && Win.IsWindow(rec.Hwnd) && !RestoreOriginal(rec))
@@ -884,6 +912,7 @@ internal sealed class EmbedEngine : IDisposable
     {
         foreach (var rec in new List<EmbedRecord>(_records.Values))
         {
+            rec.ClearDragState();
             try
             {
                 if (rec.StyleSaved && Win.IsWindow(rec.Hwnd)) RestoreOriginal(rec);
@@ -928,6 +957,7 @@ internal sealed class EmbedEngine : IDisposable
         if (rec.Status == EmbedStatus.Idle || rec.Status == EmbedStatus.Detached || rec.Status == EmbedStatus.Embedding) return;
 
         var hwnd = rec.Hwnd;
+        if (rec.Status == EmbedStatus.Embedded && rec.NextRetryTick > _clock.ElapsedMilliseconds) return;
         if (!Win.IsWindow(hwnd))
         {
             if (rec.Status != EmbedStatus.Failed) Fail(rec, "overlay window destroyed", "window-gone");
@@ -945,12 +975,9 @@ internal sealed class EmbedEngine : IDisposable
         // --- Case 1: Explorer restarted / taskbar changed -> tray hwnd differs ---
         if (trayNow == IntPtr.Zero)
         {
-            if (rec.Status != EmbedStatus.Failed)
-            {
-                RestoreOriginal(rec);
-                rec.Rect = default;
-                Fail(rec, "taskbar not found", "taskbar-gone");
-            }
+            // Keep a still-valid taskbar child during a transient lookup miss.
+            // TryEmbed verifies the old parent/slot before retaining embedded.
+            TryEmbed(rec, isReattach: true);
             return;
         }
         if (trayNow != rec.TrayHwnd)
@@ -970,19 +997,23 @@ internal sealed class EmbedEngine : IDisposable
 
         // --- Case 3: geometry/DPI changed OR the obstacle layout changed. Recompute every tick;
         // if the slot we would choose now differs from where we are, re-layout. This catches a
-        // growing task list (MSTaskSwWClass width changes without the tray rect changing). ---
-        if (!ComputeSlot(rec.TrayHwnd, rec.WantW, rec.WantH, rec.Hwnd, rec.MinWidth, rec.MinHeight, rec.Placement, rec.DragTargetLeft,
+        // growing task list (MSTaskSwWClass width changes without the tray rect changing).
+        // Only actual taskbar descendants are obstacles, so top-level application
+        // movement cannot change this result, while taskbar button changes still can.
+        if (!ComputeSlot(rec.TrayHwnd, rec.WantW, rec.WantH, rec.Hwnd, rec.MinWidth, rec.MinHeight, rec.Placement, rec.DragTargetLeft, rec.DragGapAnchor,
                 out var slot, out var dpi, out var why, out var whyCode, out var applied, out var slotName))
         {
-            RestoreOriginal(rec);
-            rec.Rect = default;
+            // A transiently full taskbar is recoverable. Keep the last valid
+            // parent/rect and let TryEmbed retry after its bounded backoff.
             rec.ReasonCode = whyCode;
-            Fail(rec, why, "no-space");
+            TryEmbed(rec, isReattach: true);
             return;
         }
-        if (slot != rec.Rect || dpi != rec.LastDpi || !ReadTrayRect(rec.TrayHwnd).Equals(rec.LastTrayRect))
+        var trayRectNow = ReadTrayRect(rec.TrayHwnd);
+        bool trayMetricsChanged = dpi != rec.LastDpi || !trayRectNow.Equals(rec.LastTrayRect);
+        if (slot != rec.Rect || trayMetricsChanged)
         {
-            Log($"tick reembed: slot {slot} rec {rec.Rect} dpi {dpi}/{rec.LastDpi} tray {ReadTrayRect(rec.TrayHwnd)} last {rec.LastTrayRect}");
+            Log($"tick reembed: slot {slot} rec {rec.Rect} dpi {dpi}/{rec.LastDpi} tray {trayRectNow} last {rec.LastTrayRect}");
             TryEmbed(rec, isReattach: true);
             return;
         }

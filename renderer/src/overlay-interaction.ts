@@ -273,6 +273,10 @@ export function useOverlayInteraction(
 
   // Esc 取消本次拖动（回滚到开始前 rect）；窗口失焦同样按取消处理，避免悬挂的交互态。
   React.useEffect(() => {
+    if (liveRef.current.locked && sessionRef.current) finish(null, true);
+  }, [options.locked, finish]);
+
+  React.useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') finish(null, true);
     };

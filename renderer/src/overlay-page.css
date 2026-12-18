@@ -446,7 +446,8 @@
   transform-origin: top left;
   transition: width 0.14s ease, height 0.14s ease;
 }
-.op-preview-widget { width: 100%; height: 100%; }
+.op-preview-widget { width: 100%; height: 100%; -webkit-app-region: no-drag; }
+.op-preview-widget .ov-root { -webkit-app-region: no-drag; }
 
 .op-source-badge {
   position: absolute;

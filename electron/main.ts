@@ -189,6 +189,7 @@ let proxyClient: ProxySoftwareClient;
 let limitService: TrafficLimitService;
 let settings: Settings = { ...DEFAULT_SETTINGS };
 let settingsFile = '';
+let settingsWritesClosed = false;
 let isQuitting = false;
 let quittingInProgress = false;
 let pruneTimer: NodeJS.Timeout | null = null;
@@ -332,11 +333,42 @@ function normalizeOverlaySettings(raw: unknown): OverlaySettings {
 }
 
 function saveSettings(): void {
+  if (!settingsFile || settingsWritesClosed) return;
+  const targetFile = settingsFile;
+  const snapshot = JSON.stringify(settings, null, 2);
+  settingsWriteChain = settingsWriteChain
+    .catch(() => undefined)
+    .then(async () => {
+      try {
+        await fs.promises.mkdir(path.dirname(targetFile), { recursive: true });
+        await fs.promises.writeFile(targetFile, snapshot, 'utf8');
+      } catch {
+        /* ignore */
+      }
+    });
+}
+
+async function drainSettingsWrites(): Promise<void> {
+  while (true) {
+    const pending = settingsWriteChain;
+    await pending.catch(() => undefined);
+    if (pending === settingsWriteChain) return;
+  }
+}
+
+function overlayUsesFloatingWindow(): boolean {
+  return settings.overlay.mode === 'float' || overlayHost.taskbarStatus === 'failed';
+}
+
+function applyOverlayWindowInteraction(win: BrowserWindow, floatingLayout = overlayUsesFloatingWindow()): void {
+  if (!win || win.isDestroyed()) return;
+  const clickThrough = floatingLayout && settings.overlay.locked;
   try {
-    fs.mkdirSync(path.dirname(settingsFile), { recursive: true });
-    fs.writeFileSync(settingsFile, JSON.stringify(settings, null, 2), 'utf8');
+    // A locked fixed overlay is informational. Let the application below it
+    // receive mouse input; unlocking from the settings page restores input.
+    win.setIgnoreMouseEvents(clickThrough, { forward: true });
   } catch {
-    /* ignore */
+    /* ignore transient window teardown */
   }
 }
 
@@ -482,6 +514,13 @@ let overlayRebuildToken = 0;
 let overlayLayoutSignature = '';
 let overlayTaskbarLayoutSeq = 0;
 let overlayTaskbarLayoutChain: Promise<void> = Promise.resolve();
+let overlayTaskbarRecoveryTimer: NodeJS.Timeout | null = null;
+let overlayInteractionGeneration = 0;
+
+// Settings edits arrive from a debounced editor and can be much more frequent
+// than disk writes. Keep the main process event loop free while preserving the
+// ordering of snapshots (the last queued snapshot always wins).
+let settingsWriteChain: Promise<void> = Promise.resolve();
 
 /* ---------------- v1.2.0 悬浮窗直接操纵（主进程是唯一几何权威） ---------------- */
 
@@ -511,11 +550,15 @@ interface OverlayTaskbarGesture {
   lastPlacement: TaskbarPlacement | null;
   originalPlacement: OverlayTaskbarPlacement | null;
   startPhysicalX: number;
+  generation: number;
+  ending: boolean;
+  cancelRequested: boolean;
 }
 
 let overlayFloatGesture: OverlayFloatGesture | null = null;
 let overlayTaskbarGesture: OverlayTaskbarGesture | null = null;
 let overlayTaskbarGestureStarting = false;
+let overlayTaskbarGestureStartingGeneration: number | null = null;
 
 const OVERLAY_INTERACTION_TICK_MS = 16;
 
@@ -620,19 +663,16 @@ function overlayStopTaskbarGestureTimer(g: OverlayTaskbarGesture): void {
 
 /** 取消任何进行中的直接操纵（窗口销毁 / 锁定 / 模式切换时）：不提交，回滚。 */
 function overlayCancelInteractions(): void {
+  // Invalidate an async taskbar begin request as well as an already-created
+  // gesture. The begin call may still be waiting on the helper when the user
+  // locks the overlay or switches mode.
+  overlayInteractionGeneration++;
   if (overlayFloatGesture) overlayEndFloatGesture(false);
   if (overlayTaskbarGesture) {
-    const g = overlayTaskbarGesture;
-    overlayStopTaskbarGestureTimer(g);
-    overlayTaskbarGesture = null;
-    overlayHost.interaction = 'idle';
-    try {
-      void endTaskbarOverlayDrag(g.handle, false).catch(() => undefined);
-    } catch {
-      /* ignore */
-    }
+    void overlayEndTaskbarGesture(false);
   }
-  if (overlayTaskbarGestureStarting && !overlayTaskbarGesture) overlayHost.interaction = 'idle';
+  // Keep the starting guard until its helper request and any rollback settle.
+  // Otherwise a new begin can overlap the old HWND drag in the native helper.
   overlayHost.interaction = 'idle';
 }
 
@@ -791,19 +831,40 @@ async function overlayStartTaskbarGesture(req: Record<string, unknown>): Promise
   }
   const startPhysicalX = overlayTaskbarPointerPhysicalX(point);
   const originalPlacement = overlayTaskbarPlacementFromSettings();
+  const generation = ++overlayInteractionGeneration;
   overlayTaskbarGestureStarting = true;
+  overlayTaskbarGestureStartingGeneration = generation;
   overlayHost.interaction = 'taskbar-dragging';
   pushOverlayStatus();
   try {
     const result = await beginTaskbarOverlayDrag(handle, startPhysicalX);
-    if (overlayWindow !== win || win.isDestroyed()) {
-      overlayTaskbarGestureStarting = false;
-      overlayHost.interaction = 'idle';
+    if (
+      generation !== overlayInteractionGeneration ||
+      settings.overlay.locked ||
+      settings.overlay.mode !== 'taskbar' ||
+      overlayWindow !== win ||
+      win.isDestroyed()
+    ) {
+      if (result?.ok && overlayTaskbarGestureStartingGeneration === generation && !overlayTaskbarGesture) {
+        try {
+          await endTaskbarOverlayDrag(handle, false);
+        } catch {
+          /* helper may already have cancelled the drag */
+        }
+      }
+      if (overlayTaskbarGestureStartingGeneration === generation) {
+        overlayTaskbarGestureStarting = false;
+        overlayTaskbarGestureStartingGeneration = null;
+        if (overlayHost.interaction === 'taskbar-dragging') overlayHost.interaction = 'idle';
+      }
       return overlayInteractionOutcome(false, '窗口已关闭');
     }
     if (!result || !result.ok) {
-      overlayTaskbarGestureStarting = false;
-      overlayHost.interaction = 'idle';
+      if (overlayTaskbarGestureStartingGeneration === generation) {
+        overlayTaskbarGestureStarting = false;
+        overlayTaskbarGestureStartingGeneration = null;
+        if (overlayHost.interaction === 'taskbar-dragging') overlayHost.interaction = 'idle';
+      }
       markOverlayTaskbarFailed(result?.reason || overlayTaskbarReasonText(result?.reasonCode), win, result?.reasonCode);
       return overlayInteractionOutcome(false, result?.reason || '任务栏拖动开始失败');
     }
@@ -815,43 +876,63 @@ async function overlayStartTaskbarGesture(req: Record<string, unknown>): Promise
       lastPlacement: (result.placement as TaskbarPlacement | undefined) ?? null,
       originalPlacement,
       startPhysicalX,
+      generation,
+      ending: false,
+      cancelRequested: false,
     };
     overlayTaskbarGesture = g;
-    overlayTaskbarGestureStarting = false;
+    if (overlayTaskbarGestureStartingGeneration === generation) {
+      overlayTaskbarGestureStarting = false;
+      overlayTaskbarGestureStartingGeneration = null;
+    }
     overlayTaskbarEmbeddedSuccess(result.rect as OverlayRect | undefined, result);
     g.timer = setInterval(() => void overlayTickTaskbarGesture(), OVERLAY_INTERACTION_TICK_MS);
     return overlayInteractionOutcome(true);
   } catch (e) {
-    overlayTaskbarGestureStarting = false;
-    overlayHost.interaction = 'idle';
+    if (overlayTaskbarGestureStartingGeneration === generation) {
+      overlayTaskbarGestureStarting = false;
+      overlayTaskbarGestureStartingGeneration = null;
+      if (overlayHost.interaction === 'taskbar-dragging') overlayHost.interaction = 'idle';
+    }
     return overlayInteractionOutcome(false, e instanceof Error ? e.message : String(e));
   }
 }
 
 function overlayTickTaskbarGesture(): void {
   const g = overlayTaskbarGesture;
-  if (!g) return;
+  if (!g || g.ending) return;
+  if (g.generation !== overlayInteractionGeneration || settings.overlay.locked || settings.overlay.mode !== 'taskbar') {
+    void overlayEndTaskbarGesture(false);
+    return;
+  }
   g.chain = g.chain.then(async () => {
-    if (overlayTaskbarGesture !== g) return;
+    if (overlayTaskbarGesture !== g || g.ending || g.generation !== overlayInteractionGeneration || settings.overlay.locked) return;
     const point = overlayCursorPoint();
     if (!point) return;
     const physicalX = overlayTaskbarPointerPhysicalX(point);
     try {
       const result = await moveTaskbarOverlayDrag(g.handle, physicalX);
-      if (overlayTaskbarGesture !== g) return;
+      if (overlayTaskbarGesture !== g || g.generation !== overlayInteractionGeneration || settings.overlay.locked) return;
       if (result && result.ok) {
         g.lastPlacement = (result.placement as TaskbarPlacement | undefined) ?? g.lastPlacement;
         overlayApplyTaskbarLayoutResult(result, g.win);
       } else if (result) {
-        overlayStopTaskbarGestureTimer(g);
-        overlayTaskbarGesture = null;
-        overlayHost.interaction = 'idle';
+        if (
+          result.status === 'embedded' &&
+          (result.reasonCode === 'no-space' || result.reasonCode === 'too-thin' || result.reasonCode === 'invalid-placement')
+        ) {
+          // The helper keeps the last valid child slot while a pointer is over an
+          // unavailable gap. Keep the drag alive so the overlay does not fall back
+          // or jump to the other side; the next pointer tick can re-enter the gap.
+          markOverlayTaskbarFailed(result.reason || overlayTaskbarReasonText(result.reasonCode), g.win, result.reasonCode);
+          return;
+        }
+        void overlayEndTaskbarGesture(false);
         markOverlayTaskbarFailed(result.reason || overlayTaskbarReasonText(result.reasonCode), g.win, result.reasonCode);
       }
     } catch (e) {
-      overlayStopTaskbarGestureTimer(g);
-      if (overlayTaskbarGesture === g) overlayTaskbarGesture = null;
-      overlayHost.interaction = 'idle';
+      if (overlayTaskbarGesture !== g || g.generation !== overlayInteractionGeneration || settings.overlay.locked) return;
+      void overlayEndTaskbarGesture(false);
       markOverlayTaskbarFailed(e instanceof Error ? e.message : String(e), g.win);
     }
   });
@@ -870,6 +951,12 @@ function overlayPersistTaskbarPlacement(placement: TaskbarPlacement | null | und
 async function overlayEndTaskbarGesture(commit: boolean): Promise<OverlayInteractOutcome> {
   const g = overlayTaskbarGesture;
   if (!g) return overlayInteractionOutcome(false, '没有进行中的任务栏拖动');
+  if (g.ending) {
+    if (!commit) g.cancelRequested = true;
+    return overlayInteractionOutcome(true);
+  }
+  g.ending = true;
+  if (!commit) g.cancelRequested = true;
   overlayStopTaskbarGestureTimer(g);
   try {
     await g.chain;
@@ -877,23 +964,58 @@ async function overlayEndTaskbarGesture(commit: boolean): Promise<OverlayInterac
     /* ignore */
   }
   if (overlayTaskbarGesture !== g) return overlayInteractionOutcome(true);
+  const canCommitBeforeEnd = (): boolean =>
+    commit &&
+    !g.cancelRequested &&
+    overlayTaskbarGesture === g &&
+    g.generation === overlayInteractionGeneration &&
+    !settings.overlay.locked &&
+    settings.overlay.mode === 'taskbar' &&
+    overlayWindow === g.win &&
+    !g.win.isDestroyed();
+  const commitToHelper = canCommitBeforeEnd();
   let result: TaskbarLayoutResult | null = null;
   try {
-    result = await endTaskbarOverlayDrag(g.handle, commit);
-  } catch (e) {
-    result = null;
+    result = await endTaskbarOverlayDrag(g.handle, commitToHelper);
+  } catch {
+    /* ignore transient helper teardown */
   }
+  const stillOwnsGesture = overlayTaskbarGesture === g;
+  const shouldCommit =
+    commitToHelper &&
+    stillOwnsGesture &&
+    !g.cancelRequested &&
+    g.generation === overlayInteractionGeneration &&
+    !settings.overlay.locked &&
+    settings.overlay.mode === 'taskbar' &&
+    overlayWindow === g.win &&
+    !g.win.isDestroyed();
+  if (commitToHelper && !shouldCommit && stillOwnsGesture) {
+    // Lock/mode/window ownership changed while helper end(commit=true) was in flight.
+    // The helper has already stopped dragging, so restore the pre-drag placement explicitly.
+    try {
+      result = await setTaskbarOverlayLayout(g.handle, { placement: g.originalPlacement ?? { mode: 'auto' } });
+    } catch {
+      result = null;
+    }
+  }
+  if (!stillOwnsGesture || overlayTaskbarGesture !== g) return overlayInteractionOutcome(true);
   overlayTaskbarGesture = null;
-  overlayHost.interaction = 'idle';
-  if (commit) {
+  if (overlayHost.interaction === 'taskbar-dragging') overlayHost.interaction = 'idle';
+  const canApplyResult =
+    g.generation === overlayInteractionGeneration &&
+    settings.overlay.mode === 'taskbar' &&
+    overlayWindow === g.win &&
+    !g.win.isDestroyed();
+  if (result && result.ok && canApplyResult) {
+    overlayApplyTaskbarLayoutResult(result, g.win);
+  }
+  if (shouldCommit) {
     if (result && result.ok) {
-      overlayApplyTaskbarLayoutResult(result, g.win);
       overlayPersistTaskbarPlacement(result.placement ?? g.lastPlacement);
     } else if (result) {
       markOverlayTaskbarFailed(result.reason || overlayTaskbarReasonText(result.reasonCode), g.win, result.reasonCode);
     }
-  } else if (result && result.ok) {
-    overlayApplyTaskbarLayoutResult(result, g.win);
   }
   pushOverlayStatus();
   pushOverlayData();
@@ -902,11 +1024,7 @@ async function overlayEndTaskbarGesture(commit: boolean): Promise<OverlayInterac
 
 function overlayResetAutoSize(): void {
   if (overlayFloatGesture) overlayEndFloatGesture(false);
-  if (overlayTaskbarGesture) {
-    overlayStopTaskbarGestureTimer(overlayTaskbarGesture);
-    overlayTaskbarGesture = null;
-    overlayHost.interaction = 'idle';
-  }
+  if (overlayTaskbarGesture || overlayTaskbarGestureStarting) overlayCancelInteractions();
   // “恢复自动尺寸”回到自动布局的基准位置：清掉手动尺寸以及为手动尺寸保留的锚点。
   settings = { ...settings, overlay: { ...settings.overlay, x: null, y: null, width: null, height: null } };
   overlayHost.contentSize = null;
@@ -936,10 +1054,11 @@ function overlaySetLocked(locked: boolean): void {
   sendOverlayConfig();
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     try {
-      overlayWindow.setMovable(!locked && settings.overlay.mode === 'float');
+      overlayWindow.setMovable(!locked && overlayUsesFloatingWindow());
     } catch {
       /* ignore */
     }
+    applyOverlayWindowInteraction(overlayWindow);
   }
   pushOverlayStatus();
   broadcastSettingsChanged();
@@ -1314,6 +1433,18 @@ function fallbackOverlayToFloat(): void {
 function markOverlayTaskbarFailed(reason: string | undefined, win: BrowserWindow, reasonCode?: string): void {
   if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow !== win) return;
   if (settings.overlay.mode !== 'taskbar') return;
+  if (
+    overlayHost.taskbarStatus === 'embedded' &&
+    (reasonCode === 'no-space' || reasonCode === 'too-thin' || reasonCode === 'invalid-placement')
+  ) {
+    // A transient layout miss must not detach/destroy a still-live embedded
+    // window. Keep the last valid slot and let the helper retry in place.
+    overlayHost.taskbarReason = reason || '任务栏正在重新布局';
+    overlayHost.taskbarReasonCode = reasonCode;
+    overlayHost.lastAttachedSize = '';
+    pushOverlayStatus();
+    return;
+  }
   overlayHost.taskbarStatus = 'failed';
   overlayHost.taskbarReason = reason || '任务栏嵌入失败';
   overlayHost.taskbarReasonCode = reasonCode || null;
@@ -1336,11 +1467,7 @@ function applyTaskbarStateEvent(state: TaskbarEmbedState, handle: string): void 
   } else if (state.status === 'embedded') {
     overlayTaskbarEmbeddedSuccess(state.rect as OverlayRect | undefined, state);
   } else if (state.status === 'failed') {
-    overlayHost.taskbarStatus = 'failed';
-    overlayHost.taskbarReason = state.reason || '任务栏嵌入失败';
-    overlayHost.taskbarReasonCode = state.reasonCode || null;
-    overlayHost.lastAttachedSize = '';
-    fallbackOverlayToFloat();
+    markOverlayTaskbarFailed(state.reason || '任务栏嵌入失败', win, state.reasonCode);
   } else if (state.status === 'detached') {
     // 失败已进入桌面浮窗降级：保留 failed 状态与原因，不被后续 detached/idle 冲掉。
     if (overlayHost.taskbarStatus !== 'failed') {
@@ -1506,6 +1633,10 @@ function applyFloatBounds(win: BrowserWindow, b: OverlayRect): void {
 
 function destroyOverlayWindow(): void {
   stopOverlayTicker();
+  if (overlayTaskbarRecoveryTimer) {
+    clearTimeout(overlayTaskbarRecoveryTimer);
+    overlayTaskbarRecoveryTimer = null;
+  }
   overlayCancelInteractions();
   if (overlayResizeTimer) {
     clearTimeout(overlayResizeTimer);
@@ -1557,7 +1688,7 @@ function broadcastSettingsChanged(): void {
 
 /** 针对当前 settings 重新同步悬浮窗窗口（唯一入口）。 */
 function syncOverlayWindow(): void {
-  if (overlayFloatGesture || overlayTaskbarGesture) overlayCancelInteractions();
+  if (overlayFloatGesture || overlayTaskbarGesture || overlayTaskbarGestureStarting) overlayCancelInteractions();
   // 布局/字号/模式变化后旧的“内容自然尺寸”不再可信：清掉让 recommended 尺寸接管，
   // 等 renderer 重新测量后（reportOverlaySize）再按新布局收敛，避免尺寸被上一套布局撑住。
   const layoutSignature = `${settings.overlay.displayStyle}|${settings.overlay.mode}|${settings.overlay.fontSize}`;
@@ -1593,15 +1724,24 @@ function reconcileOverlayWindow(): void {
   if (mode === 'taskbar') {
     if (overlayHost.taskbarStatus === 'failed' && !drift) {
       // 已回退为新建的桌面浮窗：状态与原因保留给 UI，不再重复重建/重撞任务栏。
+      try {
+        win.setMovable(!settings.overlay.locked);
+      } catch {
+        /* ignore transient window teardown */
+      }
+      applyOverlayWindowInteraction(win, true);
       overlayHost.lastMode = mode;
       pushOverlayStatus();
       return;
     }
-    try {
-      win.setMovable(false);
-      win.setAlwaysOnTop(false);
-    } catch {
-      /* ignore */
+    applyOverlayWindowInteraction(win);
+    if (overlayHost.lastMode !== mode || drift) {
+      try {
+        win.setMovable(false);
+        win.setAlwaysOnTop(false);
+      } catch {
+        /* ignore */
+      }
     }
     if (overlayHost.taskbarStatus === 'idle' || overlayHost.taskbarStatus === 'detached' || drift || (overlayHost.taskbarStatus === 'failed' && drift)) {
       overlayHost.attachSeq++;
@@ -1632,6 +1772,7 @@ function reconcileOverlayWindow(): void {
       } catch {
         /* ignore */
       }
+      applyOverlayWindowInteraction(win);
       const b = computeFloatBounds({
         mode: 'float',
         displays: overlayDisplays(),
@@ -1681,10 +1822,21 @@ function applyOverlayContentSize(): void {
 
 function overlayOnDisplayMetricsChanged(): void {
   if (!overlayWindow || overlayWindow.isDestroyed()) return;
-  if (overlayFloatGesture || overlayTaskbarGesture) overlayCancelInteractions();
+  if (overlayFloatGesture || overlayTaskbarGesture || overlayTaskbarGestureStarting) overlayCancelInteractions();
   if (settings.overlay.mode === 'taskbar' && overlayHost.taskbarStatus === 'embedded') {
-    overlayHost.taskbarStatus = 'detached';
-    overlayHost.lastAttachedSize = '';
+    // The helper owns the parent relationship and already watches DPI/taskbar
+    // metrics. Do not mark the live window detached on every display event:
+    // that used to trigger a detach/attach race and make the overlay vanish.
+    if (overlayTaskbarRecoveryTimer) clearTimeout(overlayTaskbarRecoveryTimer);
+    const win = overlayWindow;
+    overlayTaskbarRecoveryTimer = setTimeout(() => {
+      overlayTaskbarRecoveryTimer = null;
+      if (!overlayWindow || overlayWindow.isDestroyed() || overlayWindow !== win) return;
+      if (settings.overlay.mode !== 'taskbar' || overlayHost.taskbarStatus !== 'embedded') return;
+      overlayHost.lastAttachedSize = '';
+      applyTaskbarEmbeddedSize(win);
+    }, 120);
+    return;
   }
   syncOverlayWindow();
 }
@@ -1769,6 +1921,7 @@ function createOverlayWindow(fallbackReason: string | null = null): void {
   overlayHost.windowAlive = true;
   overlayHost.rect = { ...bounds };
   win.setSkipTaskbar(true);
+  applyOverlayWindowInteraction(win, floatLayout);
   if (floatLayout) {
     try {
       win.setAlwaysOnTop(true, 'screen-saver');
@@ -1851,6 +2004,7 @@ function createOverlayWindow(fallbackReason: string | null = null): void {
     } catch {
       /* ignore */
     }
+    applyOverlayWindowInteraction(win, true);
   }
 }
 function showMainWindow(): void {
@@ -1986,6 +2140,10 @@ async function switchDataDir(target: string): Promise<{ ok: boolean; error?: str
     } catch {
       /* ignore */
     }
+    overlayCancelInteractions();
+    saveSettings();
+    settingsWritesClosed = true;
+    await drainSettingsWrites();
     fs.mkdirSync(target, { recursive: true });
     for (const name of ['netscope.db', 'netscope.db-wal', 'netscope.db-shm', 'settings.json', 'capture.log', 'traffic-limits.json']) {
       const src = path.join(current, name);
@@ -2011,6 +2169,8 @@ async function switchDataDir(target: string): Promise<{ ok: boolean; error?: str
     return { ok: true, dataDir: target };
   } catch (e) {
     dataDirChanging = false;
+    settingsWritesClosed = false;
+    saveSettings();
     return { ok: false, error: `切换数据目录失败：${e instanceof Error ? e.message : String(e)}` };
   }
 }
@@ -2079,6 +2239,7 @@ function registerIpc(): void {
     return handleOverlayInteract(req);
   });
   ipcMain.handle('overlay:update', (_e, patch: Partial<OverlaySettings>) => {
+    if (settingsWritesClosed) return settings.overlay;
     settings = normalizeSettings({ ...settings, overlay: { ...settings.overlay, ...(patch || {}) } });
     saveSettings();
     syncOverlayWindow();
@@ -2087,6 +2248,7 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('app:updateSettings', async (_e, patch: Partial<Settings>) => {
+    if (settingsWritesClosed) return settings;
     const prev = settings;
     settings = normalizeSettings({ ...settings, ...patch });
     saveSettings();
@@ -2289,6 +2451,8 @@ function updateTray(): void {
 }
 
 async function shutdown(): Promise<void> {
+  saveSettings();
+  settingsWritesClosed = true;
   try {
     proxyClient.stop();
   } catch {
@@ -2318,6 +2482,7 @@ async function shutdown(): Promise<void> {
   } catch {
     /* ignore */
   }
+  await drainSettingsWrites();
 }
 
 const gotLock = app.requestSingleInstanceLock();
