@@ -13,6 +13,7 @@ const api = {
   getOverview: () => ipcRenderer.invoke('data:overview'),
   getTraffic: (query: unknown) => ipcRenderer.invoke('data:traffic', query),
   getTrafficSeries: (query: unknown, appIds: string[]) => ipcRenderer.invoke('data:trafficSeries', query, appIds),
+  getTrafficDetail: (appId: string, query: unknown) => ipcRenderer.invoke('data:trafficDetail', appId, query),
   getPower: (query: unknown) => ipcRenderer.invoke('data:power', query),
   getPowerSeries: (query: unknown, appIds: string[]) => ipcRenderer.invoke('data:powerSeries', query, appIds),
   getHardware: (query: unknown) => ipcRenderer.invoke('data:hardware', query),

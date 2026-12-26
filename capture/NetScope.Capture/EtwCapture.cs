@@ -20,6 +20,7 @@ public sealed class ProcessCache
     {
         public AppIdentity.AppRef App = new("unknown", "未知应用", "");
         public long At;
+        public long StartTicks;
     }
 
     public AppIdentity.AppRef Resolve(int pid)
@@ -89,8 +90,22 @@ public sealed class ProcessCache
             try
             {
                 alive.Add(p.Id);
-                var app = ResolveSlow(p.Id);
-                _map[p.Id] = new Entry { App = app, At = now };
+                long startTicks = 0;
+                try { startTicks = p.StartTime.Ticks; } catch { }
+                var same = _map.TryGetValue(p.Id, out var old) &&
+                           old.App.Id != "unknown" &&
+                           (startTicks == 0 || old.StartTicks == 0 || old.StartTicks == startTicks);
+                if (same)
+                {
+                    // 已知进程只刷新时间戳：避免每 4 秒对系统全部进程重读 MainModule。
+                    old!.At = now;
+                    if (old.StartTicks == 0) old.StartTicks = startTicks;
+                }
+                else
+                {
+                    var app = ResolveSlow(p.Id);
+                    _map[p.Id] = new Entry { App = app, At = now, StartTicks = startTicks };
+                }
             }
             catch { /* ignore */ }
             finally { p.Dispose(); }
@@ -117,6 +132,7 @@ public sealed class EtwCapture : IDisposable
     public readonly ProcessCache Processes = new();
     private readonly object _lock = new();
     private readonly Dictionary<string, TrafficBucket> _buckets = new();
+    private readonly Dictionary<string, ConnectionBucket> _connections = new();
     private readonly Dictionary<string, LiveCounter> _live = new();
     private readonly Dictionary<string, Queue<(long up, long down)>> _liveHistory = new();
     private readonly Dictionary<string, LiveRate> _rates = new();
@@ -153,6 +169,19 @@ public sealed class EtwCapture : IDisposable
         public long Down;
         public long ProxyUp;
         public long ProxyDown;
+    }
+
+    /// <summary>One aggregated minute bucket per application and remote endpoint.</summary>
+    public sealed class ConnectionBucket
+    {
+        public string App = "";
+        public long Minute;
+        public string Proto = "";
+        public string RemoteIp = "";
+        public int RemotePort;
+        public bool IsProxy;
+        public long Up;
+        public long Down;
     }
 
     private sealed class LiveCounter
@@ -404,6 +433,22 @@ public sealed class EtwCapture : IDisposable
                 _knownApps[app.Id] = app;
             var minute = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 60000;
             var key2 = app.Id + "|" + minute;
+            string remoteIp = "";
+            int remotePort = 0;
+            try
+            {
+                if (sent)
+                {
+                    if (daddrIdx >= 0) remoteIp = AddrToText(data.PayloadValue(daddrIdx));
+                    if (dportIdx >= 0) remotePort = PortToInt(data.PayloadValue(dportIdx));
+                }
+                else
+                {
+                    if (saddrIdx >= 0) remoteIp = AddrToText(data.PayloadValue(saddrIdx));
+                    if (sportIdx >= 0) remotePort = PortToInt(data.PayloadValue(sportIdx));
+                }
+            }
+            catch { remoteIp = ""; remotePort = 0; }
 
             lock (_lock)
             {
@@ -421,6 +466,25 @@ public sealed class EtwCapture : IDisposable
                 {
                     b.Down += size;
                     if (isProxy) b.ProxyDown += size;
+                }
+
+                if (remoteIp.Length > 0 && remotePort > 0 && remotePort <= 65535)
+                {
+                    var connKey = app.Id + "|" + minute + "|" + (tcp ? "tcp" : "udp") + "|" + remoteIp + "|" + remotePort + "|" + (isProxy ? "1" : "0");
+                    if (!_connections.TryGetValue(connKey, out var cb))
+                    {
+                        cb = new ConnectionBucket
+                        {
+                            App = app.Id,
+                            Minute = minute,
+                            Proto = tcp ? "tcp" : "udp",
+                            RemoteIp = remoteIp,
+                            RemotePort = remotePort,
+                            IsProxy = isProxy,
+                        };
+                        _connections[connKey] = cb;
+                    }
+                    if (sent) cb.Up += size; else cb.Down += size;
                 }
 
                 if (!_live.TryGetValue(app.Id, out var lc))
@@ -452,6 +516,48 @@ public sealed class EtwCapture : IDisposable
     }
 
     private static int Swap16(int v) => ((v & 0xFF) << 8) | ((v >> 8) & 0xFF);
+
+    /// <summary>Convert an ETW address payload (IPv4 Int32 or IPv4/IPv6 byte[]) to text.</summary>
+    private static string AddrToText(object? val)
+    {
+        if (val == null) return "";
+        try
+        {
+            if (val is System.Net.IPAddress addr)
+            {
+                if (addr.IsIPv4MappedToIPv6) addr = addr.MapToIPv4();
+                return addr.ToString();
+            }
+            if (val is byte[] b)
+            {
+                if (b.Length == 4 || b.Length == 16)
+                {
+                    var ip = new System.Net.IPAddress(b);
+                    if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+                    return ip.ToString();
+                }
+                return "";
+            }
+            uint u;
+            if (val is int i32) u = unchecked((uint)i32);
+            else u = Convert.ToUInt32(val);
+            return $"{(u & 0xFF)}.{((u >> 8) & 0xFF)}.{((u >> 16) & 0xFF)}.{((u >> 24) & 0xFF)}";
+        }
+        catch { return ""; }
+    }
+
+    /// <summary>Convert an ETW port payload (network-order Int32 low 16 bits or 2-byte array).</summary>
+    private static int PortToInt(object? val)
+    {
+        if (val == null) return 0;
+        try
+        {
+            if (val is byte[] b && b.Length == 2) return (b[0] << 8) | b[1];
+            int raw = Convert.ToInt32(val);
+            return Swap16(raw & 0xFFFF);
+        }
+        catch { return 0; }
+    }
 
     /// <summary>
     /// Track process main-image loads from the Kernel-Process provider so a PID
@@ -606,6 +712,8 @@ public sealed class EtwCapture : IDisposable
                     var cutoff = minute - 15;
                     foreach (var key in _buckets.Where(x => x.Value.Minute < cutoff).Select(x => x.Key).ToList())
                         _buckets.Remove(key);
+                    foreach (var key in _connections.Where(x => x.Value.Minute < cutoff).Select(x => x.Key).ToList())
+                        _connections.Remove(key);
                 }
             }
         }
@@ -626,6 +734,27 @@ public sealed class EtwCapture : IDisposable
                     Down = b.Down,
                     ProxyUp = b.ProxyUp,
                     ProxyDown = b.ProxyDown,
+                })
+                .ToList();
+        }
+    }
+
+    public List<ConnectionBucket> GetConnections(long sinceMinute)
+    {
+        lock (_lock)
+        {
+            return _connections.Values
+                .Where(c => c.Minute >= sinceMinute)
+                .Select(c => new ConnectionBucket
+                {
+                    App = c.App,
+                    Minute = c.Minute,
+                    Proto = c.Proto,
+                    RemoteIp = c.RemoteIp,
+                    RemotePort = c.RemotePort,
+                    IsProxy = c.IsProxy,
+                    Up = c.Up,
+                    Down = c.Down,
                 })
                 .ToList();
         }
@@ -687,7 +816,8 @@ public sealed class EtwCapture : IDisposable
     {
         var last = Interlocked.Read(ref _lastEventTicks);
         int bucketCount;
-        lock (_lock) bucketCount = _buckets.Count;
+        int connectionCount;
+        lock (_lock) { bucketCount = _buckets.Count; connectionCount = _connections.Count; }
         return new
         {
             active = Active,
@@ -708,6 +838,7 @@ public sealed class EtwCapture : IDisposable
             udpBytes = Interlocked.Read(ref _udpBytes),
             proxyPorts = _proxy.Ports,
             buckets = bucketCount,
+            connectionBuckets = connectionCount,
             samplePayloadNames = _sampleNames,
             unknownEvents = _unknownEvents.ToDictionary(k => k.Key, v => v.Value),
             error = Error,
@@ -775,9 +906,9 @@ public sealed class CpuSampler : IDisposable
         try
         {
             var nowMs = _sw.Elapsed.TotalMilliseconds;
-            // No /live request for 20s: fall back to roughly one sample per 3s instead of 1s.
+            // No /live request for 20s: fall back to roughly one sample per 5s instead of 1s.
             if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - LiveActivity.LastLiveAtMs > 20000
-                && nowMs - _lastSampleMs < 2500)
+                && nowMs - _lastSampleMs < 5000)
                 return;
             var elapsed = Math.Max(1, nowMs - _lastSampleMs);
             _lastSampleMs = nowMs;

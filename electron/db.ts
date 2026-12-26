@@ -99,6 +99,38 @@ export interface TrafficSummary {
   trafficSinceMinute?: number;
 }
 
+export interface AppTrafficDetailMinute {
+  minute: number;
+  up: number;
+  down: number;
+  total: number;
+  proxyUp: number;
+  proxyDown: number;
+}
+
+export interface AppTrafficDetail {
+  range: ResolvedRange;
+  app: TrafficApp;
+  buckets: TrafficBucket[];
+  /** 该应用流量最高的 30 个分钟记录（仅本软件 ETW 实测） */
+  minutes: AppTrafficDetailMinute[];
+  /** 按远端地址汇总的连接级流量去向（v1.2.4 起采集，旧历史没有此数据） */
+  connections: AppConnectionEndpoint[];
+}
+
+export interface AppConnectionEndpoint {
+  remoteIp: string;
+  remotePort: number;
+  proto: string;
+  isProxy: boolean;
+  up: number;
+  down: number;
+  total: number;
+  activeMinutes: number;
+  firstMinute: number;
+  lastMinute: number;
+}
+
 export interface PowerBucket {
   key: string;
   label: string;
@@ -454,6 +486,18 @@ CREATE TABLE IF NOT EXISTS traffic (
   proxy_down INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (app_id, minute)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS connection_traffic (
+  app_id TEXT NOT NULL,
+  minute INTEGER NOT NULL,
+  proto TEXT NOT NULL,
+  remote_ip TEXT NOT NULL,
+  remote_port INTEGER NOT NULL DEFAULT 0,
+  is_proxy INTEGER NOT NULL DEFAULT 0,
+  up_bytes INTEGER NOT NULL DEFAULT 0,
+  down_bytes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (app_id, minute, proto, remote_ip, remote_port, is_proxy)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_connection_traffic_minute ON connection_traffic(minute);
 CREATE TABLE IF NOT EXISTS power (
   app_id TEXT NOT NULL,
   minute INTEGER NOT NULL,
@@ -479,6 +523,10 @@ CREATE TABLE IF NOT EXISTS hardware_power (
 CREATE INDEX IF NOT EXISTS idx_traffic_minute ON traffic(minute);
 CREATE INDEX IF NOT EXISTS idx_power_minute ON power(minute);
 CREATE INDEX IF NOT EXISTS idx_hardware_minute ON hardware_power(minute);
+CREATE INDEX IF NOT EXISTS idx_traffic_minute_cover ON traffic(minute, up_bytes, down_bytes, proxy_up, proxy_down);
+CREATE INDEX IF NOT EXISTS idx_traffic_app_cover ON traffic(app_id, minute, up_bytes, down_bytes, proxy_up, proxy_down);
+CREATE INDEX IF NOT EXISTS idx_power_minute_cover ON power(minute, cpu_mj, display_mj, disk_mj, net_mj, other_mj, total_mj, active_ms);
+CREATE INDEX IF NOT EXISTS idx_power_app_cover ON power(app_id, minute, cpu_mj, display_mj, disk_mj, net_mj, other_mj, total_mj, active_ms);
 CREATE TABLE IF NOT EXISTS system_traffic (
   app_id TEXT NOT NULL,
   minute INTEGER NOT NULL,
@@ -519,6 +567,7 @@ interface MinuteTotal {
 export class AppDatabase {
   private db: DatabaseSync;
   private stmtUpsertTraffic: StatementSync;
+  private stmtUpsertConnection: StatementSync;
   private stmtUpsertPower: StatementSync;
   private stmtUpsertHardware: StatementSync;
   private stmtGetApp: StatementSync;
@@ -539,6 +588,12 @@ export class AppDatabase {
       `INSERT INTO traffic(app_id, minute, up_bytes, down_bytes, proxy_up, proxy_down) VALUES(?, ?, ?, ?, ?, ?)
        ON CONFLICT(app_id, minute) DO UPDATE SET up_bytes = excluded.up_bytes, down_bytes = excluded.down_bytes,
          proxy_up = excluded.proxy_up, proxy_down = excluded.proxy_down`,
+    );
+    this.stmtUpsertConnection = this.db.prepare(
+      `INSERT INTO connection_traffic(app_id, minute, proto, remote_ip, remote_port, is_proxy, up_bytes, down_bytes)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(app_id, minute, proto, remote_ip, remote_port, is_proxy) DO UPDATE SET
+         up_bytes = excluded.up_bytes, down_bytes = excluded.down_bytes`,
     );
     this.stmtUpsertPower = this.db.prepare(
       `INSERT INTO power(app_id, minute, cpu_mj, display_mj, disk_mj, net_mj, other_mj, total_mj, active_ms)
@@ -685,6 +740,46 @@ export class AppDatabase {
           this.stmtInsertApp.run(id, meta.path, meta.name, Math.floor(now / 1000), Math.floor(now / 1000));
         }
         this.stmtUpsertTraffic.run(id, r.minute, r.up, r.down, r.proxyUp, r.proxyDown);
+      }
+    });
+    return clean.length;
+  }
+
+  /** 连接级流量明细（按 app + 分钟 + 远端地址聚合）批量写入。 */
+  upsertConnections(
+    rows: {
+      appId: string;
+      minute: number;
+      proto: string;
+      remoteIp: string;
+      remotePort: number;
+      up: number;
+      down: number;
+      isProxy?: boolean;
+    }[],
+  ): number {
+    if (!rows.length) return 0;
+    const clean = rows
+      .map((r) => ({
+        appId: canonicalAppId(r.appId),
+        minute: Math.floor(Number(r.minute)),
+        proto: String(r.proto || '').toLowerCase().slice(0, 8),
+        remoteIp: String(r.remoteIp || '').trim().slice(0, 64),
+        remotePort: Math.max(0, Math.min(65535, Math.floor(Number(r.remotePort) || 0))),
+        isProxy: r.isProxy ? 1 : 0,
+        up: Math.max(0, Math.round(Number(r.up) || 0)),
+        down: Math.max(0, Math.round(Number(r.down) || 0)),
+      }))
+      .filter((r) => r.appId && Number.isFinite(r.minute) && r.remoteIp.length > 0 && r.proto.length > 0 && r.remotePort > 0);
+    if (!clean.length) return 0;
+    const now = Date.now();
+    this.inTransaction(() => {
+      for (const r of clean) {
+        if (!this.stmtGetApp.get(r.appId)) {
+          const meta = resolveAppMeta(r.appId);
+          this.stmtInsertApp.run(r.appId, meta.path, meta.name, Math.floor(now / 1000), Math.floor(now / 1000));
+        }
+        this.stmtUpsertConnection.run(r.appId, r.minute, r.proto, r.remoteIp, r.remotePort, r.isProxy, r.up, r.down);
       }
     });
     return clean.length;
@@ -1389,6 +1484,95 @@ export class AppDatabase {
     return result;
   }
 
+  /** 单个应用的流量明细：按时间桶的完整通道拆分 + 流量最高的分钟记录。 */
+  getAppTrafficDetail(appId: string, range: ResolvedRange, systemEnabled = true): AppTrafficDetail | null {
+    const summary = this.getTrafficSummary(range, 100000, systemEnabled);
+    const app = summary.apps.find((a) => a.appId === appId);
+    if (!app) return null;
+    const s = this.getTrafficSeries(range, [appId], systemEnabled)[appId];
+    const buckets: TrafficBucket[] = summary.buckets.map((b, i) => ({
+      key: b.key,
+      label: b.label,
+      startMinute: b.startMinute,
+      up: s?.up[i] ?? 0,
+      down: s?.down[i] ?? 0,
+      total: (s?.up[i] ?? 0) + (s?.down[i] ?? 0),
+      proxyUp: s?.proxyUp[i] ?? 0,
+      proxyDown: s?.proxyDown[i] ?? 0,
+      directUp: s?.directUp[i] ?? 0,
+      directDown: s?.directDown[i] ?? 0,
+      ownUp: s?.ownUp[i] ?? 0,
+      ownDown: s?.ownDown[i] ?? 0,
+      systemUp: s?.systemUp[i] ?? 0,
+      systemDown: s?.systemDown[i] ?? 0,
+    }));
+    const rows = this.db
+      .prepare(
+        `SELECT minute, SUM(up_bytes) AS up, SUM(down_bytes) AS down,
+                SUM(proxy_up) AS pup, SUM(proxy_down) AS pdown
+         FROM traffic WHERE app_id = ? AND minute >= ? AND minute < ? GROUP BY minute
+         ORDER BY (SUM(up_bytes) + SUM(down_bytes)) DESC LIMIT 30`,
+      )
+      .all(appId, range.fromMinute, range.toMinute) as unknown as {
+      minute: number;
+      up: number;
+      down: number;
+      pup: number;
+      pdown: number;
+    }[];
+    const minutes: AppTrafficDetailMinute[] = rows.map((r) => {
+      const up = Number(r.up) || 0;
+      const down = Number(r.down) || 0;
+      return {
+        minute: Number(r.minute),
+        up,
+        down,
+        total: up + down,
+        proxyUp: Math.min(up, Number(r.pup) || 0),
+        proxyDown: Math.min(down, Number(r.pdown) || 0),
+      };
+    });
+    const connRows = this.db
+      .prepare(
+        `SELECT remote_ip, remote_port, proto, is_proxy,
+                SUM(up_bytes) AS up, SUM(down_bytes) AS down,
+                COUNT(DISTINCT minute) AS active_minutes,
+                MIN(minute) AS first_minute, MAX(minute) AS last_minute
+         FROM connection_traffic
+         WHERE app_id = ? AND minute >= ? AND minute < ?
+         GROUP BY remote_ip, remote_port, proto, is_proxy
+         ORDER BY (SUM(up_bytes) + SUM(down_bytes)) DESC LIMIT 200`,
+      )
+      .all(appId, range.fromMinute, range.toMinute) as unknown as {
+      remote_ip: string;
+      remote_port: number;
+      proto: string;
+      is_proxy: number;
+      up: number;
+      down: number;
+      active_minutes: number;
+      first_minute: number;
+      last_minute: number;
+    }[];
+    const connections: AppConnectionEndpoint[] = connRows.map((r) => {
+      const up = Number(r.up) || 0;
+      const down = Number(r.down) || 0;
+      return {
+        remoteIp: String(r.remote_ip),
+        remotePort: Number(r.remote_port),
+        proto: String(r.proto),
+        isProxy: Number(r.is_proxy) === 1,
+        up,
+        down,
+        total: up + down,
+        activeMinutes: Number(r.active_minutes) || 0,
+        firstMinute: Number(r.first_minute),
+        lastMinute: Number(r.last_minute),
+      };
+    });
+    return { range, app, buckets, minutes, connections };
+  }
+
   getTodayMinuteSeries(range: ResolvedRange, systemEnabled = true): { minute: number; up: number; down: number }[] {
     const rows = this.db
       .prepare(
@@ -1750,16 +1934,17 @@ export class AppDatabase {
 
   pruneBefore(minute: number): number {
     const a = this.db.prepare('DELETE FROM traffic WHERE minute < ?').run(minute);
+    const ac = this.db.prepare('DELETE FROM connection_traffic WHERE minute < ?').run(minute);
     const b = this.db.prepare('DELETE FROM power WHERE minute < ?').run(minute);
     const c = this.db.prepare('DELETE FROM hardware_power WHERE minute < ?').run(minute);
     const d = this.db.prepare('DELETE FROM system_traffic WHERE minute < ?').run(minute);
     const e = this.db.prepare('DELETE FROM risk_events WHERE minute < ?').run(minute);
-    return Number(a.changes) + Number(b.changes) + Number(c.changes) + Number(d.changes) + Number(e.changes);
+    return Number(a.changes) + Number(ac.changes) + Number(b.changes) + Number(c.changes) + Number(d.changes) + Number(e.changes);
   }
 
   clearData(): void {
     this.inTransaction(() => {
-      this.db.exec('DELETE FROM traffic; DELETE FROM power; DELETE FROM hardware_power; DELETE FROM system_traffic; DELETE FROM risk_events;');
+      this.db.exec('DELETE FROM traffic; DELETE FROM connection_traffic; DELETE FROM power; DELETE FROM hardware_power; DELETE FROM system_traffic; DELETE FROM risk_events;');
     });
   }
 

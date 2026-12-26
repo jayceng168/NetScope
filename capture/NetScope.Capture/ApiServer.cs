@@ -110,6 +110,17 @@ public sealed class ApiServer : IDisposable
                     Write(res, 200, new { now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), buckets = arr });
                     break;
                 }
+                case "/connections":
+                {
+                    long since = 0;
+                    long.TryParse(q["since"], out since);
+                    var connections = _etw.GetConnections(since);
+                    var arr = new List<object[]>(connections.Count);
+                    foreach (var c in connections)
+                        arr.Add(new object[] { c.App, c.Minute, c.Proto, c.RemoteIp, c.RemotePort, c.Up, c.Down, c.IsProxy ? 1 : 0 });
+                    Write(res, 200, new { now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), connections = arr });
+                    break;
+                }
                 case "/power":
                 {
                     long since = 0;

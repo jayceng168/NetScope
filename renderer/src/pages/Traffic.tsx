@@ -15,7 +15,7 @@ import {
   YAxis,
 } from 'recharts';
 import { api } from '../api';
-import type { RangeQuery, TrafficApp, TrafficLimitRule, TrafficLimitState, TrafficSummary } from '../types';
+import type { AppTrafficDetail, RangeQuery, TrafficApp, TrafficLimitRule, TrafficLimitState, TrafficSummary } from '../types';
 import {
   AppIcon,
   ChartTip,
@@ -98,8 +98,50 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
   const [limitEndTime, setLimitEndTime] = React.useState('');
   const [limitWeekdays, setLimitWeekdays] = React.useState<number[]>([]);
   const [limitSaving, setLimitSaving] = React.useState(false);
+  const [detailAppId, setDetailAppId] = React.useState<string | null>(null);
+  const [detail, setDetail] = React.useState<AppTrafficDetail | null>(null);
+  const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [detailFilter, setDetailFilter] = React.useState('');
 
   const qKey = `${query.preset ?? 'today'}|${query.days ?? ''}|${query.from ?? ''}|${query.to ?? ''}|${retentionDays}|${refreshKey}`;
+
+  const detailConnections = React.useMemo(() => {
+    const list = detail?.connections ?? [];
+    const kw = detailFilter.trim().toLowerCase();
+    if (!kw) return list;
+    return list.filter((c) =>
+      `${c.remoteIp}:${c.remotePort} ${c.proto} ${c.isProxy ? '代理入口 代理' : '直连'}`.toLowerCase().includes(kw),
+    );
+  }, [detail, detailFilter]);
+
+  React.useEffect(() => {
+    setDetailFilter('');
+    if (!detailAppId) {
+      setDetail(null);
+      return;
+    }
+    let alive = true;
+    setDetailLoading(true);
+    setDetailError(null);
+    api
+      .getTrafficDetail(detailAppId, query)
+      .then((d) => {
+        if (!alive) return;
+        setDetail(d);
+        if (!d) setDetailError('该应用在当前时间范围内没有流量记录');
+      })
+      .catch((e) => {
+        if (alive) setDetailError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (alive) setDetailLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailAppId, qKey]);
 
   const load = React.useCallback(async () => {
     try {
@@ -276,7 +318,7 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
 
   const limitRuleForApp = React.useMemo(() => {
     const m = new Map<string, TrafficLimitRule>();
-    for (const r of limitState.rules) for (const id of r.appIds) if (!m.has(id)) m.set(id, r);
+    for (const r of limitState.rules) if (r.enabled) for (const id of r.appIds) if (!m.has(id)) m.set(id, r);
     return m;
   }, [limitState.rules]);
   const allLimitSelected = sorted.length > 0 && sorted.every((a) => limitSelected.includes(a.appId));
@@ -1049,9 +1091,14 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
                           <div className="app-cell">
                             <AppIcon name={a.name} path={a.path} icons={icons} size={32} />
                             <div className="app-cell-text">
-                              <span className="app-cell-name" title={a.name}>
+                              <button
+                                type="button"
+                                className="app-cell-name app-detail-link"
+                                title="点击查看该应用的流量明细"
+                                onClick={() => setDetailAppId(a.appId)}
+                              >
                                 {a.name}
-                              </span>
+                              </button>
                               {limitRuleForApp.has(a.appId) && <span className="limit-badge">已设限</span>}
                               {a.path && (
                                 <span className="app-cell-path" title={a.path}>
@@ -1135,15 +1182,21 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
                           <span className="limit-rule-state">
                             {!r.enabled
                               ? '已停用'
-                              : st?.quotaExceeded
-                                ? '已达流量上限，已阻断'
-                                : st?.activeNow
-                                  ? '生效中'
-                                  : '不在生效时间'}
+                              : !st?.activeNow
+                                ? '不在生效时间'
+                                : st?.blocked || st?.quotaExceeded
+                                  ? '已达流量上限，已阻断'
+                                  : r.speedBps != null
+                                    ? st?.speedApplied
+                                      ? '限速生效中'
+                                      : '限速未生效'
+                                    : '生效中'}
                           </span>
                         </div>
                         <div className="limit-rule-detail">
                           {limitRuleSummary(r)} · {dateText} · {timeText} · {weekText} · 已用 {formatBytes(st?.quotaUsedBytes ?? 0)}
+                          {r.speedBps != null ? (st?.speedApplied ? ' · 限速已生效' : ' · 限速未生效') : ''}
+                          {st?.blocked ? ' · 已阻断联网' : ''}
                           {st?.error ? ` · 错误：${st.error}` : ''}
                         </div>
                       </div>
@@ -1233,6 +1286,160 @@ function TrafficPage({ query, retentionDays, refreshKey, icons, ensureIcons, toa
           </SectionCard>
         </>
       )}
+
+      <Modal
+        open={detailAppId !== null}
+        title={`${detail?.app.name ?? apps.find((a) => a.appId === detailAppId)?.name ?? detailAppId ?? ''} · 流量明细`}
+        onClose={() => setDetailAppId(null)}
+        width={900}
+        footer={<button type="button" className="btn btn-ghost" onClick={() => setDetailAppId(null)}>关闭</button>}
+      >
+        {detailLoading && !detail ? (
+          <div className="page-loading"><Spinner size={22} /> 正在读取该应用的明细…</div>
+        ) : detailError && !detail ? (
+          <Notice tone="err">{detailError}</Notice>
+        ) : detail ? (
+          <div className="app-detail">
+            <div className="app-detail-head">
+              <span className="app-detail-path" title={detail.app.path ?? ''}>{detail.app.path ?? '未知路径'}</span>
+              <span className="app-detail-range">{rangeTitle(detail.range)}</span>
+            </div>
+            <div className="app-detail-stats">
+              <StatTile label="总流量" value={formatBytes(detail.app.total)} sub={`占比 ${formatPercent(detail.app.total, total)}`} />
+              <StatTile label="下载" value={formatBytes(detail.app.down)} />
+              <StatTile label="上传" value={formatBytes(detail.app.up)} />
+              <StatTile label="代理" value={formatBytes((detail.app.proxyUp ?? 0) + (detail.app.proxyDown ?? 0))} />
+              <StatTile label="直连" value={formatBytes((detail.app.directUp ?? 0) + (detail.app.directDown ?? 0))} />
+            </div>
+            <h4 className="app-detail-heading">流量去向 · 按远端地址（连接级明细）</h4>
+            {!detail.connections || detail.connections.length === 0 ? (
+              <EmptyState
+                title="暂无连接级明细"
+                desc="连接级明细从 v1.2.4 开始采集，此前的历史流量只有汇总记录；新产生的流量会在这里列出远端地址、端口和协议。"
+              />
+            ) : (
+              <>
+                <div className="app-detail-hint">
+                  来自本机 ETW 网络事件，按分钟聚合同一应用与远端地址。直连流量显示真实远端 IP 和端口；经代理的流量在本地只能看到代理入口（127.0.0.1:端口），系统事件无法得知代理后的最终目标。地址为 IP/端口，不含域名。
+                </div>
+                <div className="app-detail-tools">
+                  <input
+                    className="input app-detail-filter"
+                    placeholder="筛选地址 / 端口 / 协议…"
+                    value={detailFilter}
+                    onChange={(e) => setDetailFilter(e.target.value)}
+                  />
+                  <span className="app-detail-count">共 {detail.connections.length} 个远端地址（按流量降序，最多显示 200 个）</span>
+                </div>
+                <div className="table-scroll app-detail-table-wrap">
+                  <table className="data-table app-detail-table app-conn-table">
+                    <thead>
+                      <tr>
+                        <th>远端地址</th>
+                        <th>类型</th>
+                        <th>协议</th>
+                        <th className="col-num">上传</th>
+                        <th className="col-num">下载</th>
+                        <th className="col-num">合计</th>
+                        <th className="col-num">占比</th>
+                        <th className="col-num">活跃</th>
+                        <th>时段</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {detailConnections.map((c) => {
+                        const f = (m: number) => {
+                          const d = new Date(m * 60000);
+                          return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                        };
+                        return (
+                          <tr key={`${c.proto}-${c.remoteIp}-${c.remotePort}-${c.isProxy ? 'p' : 'd'}`}>
+                            <td className="app-conn-addr">{c.remoteIp}:{c.remotePort}</td>
+                            <td><span className={c.isProxy ? 'conn-badge conn-badge-proxy' : 'conn-badge'}>{c.isProxy ? '代理入口' : '直连'}</span></td>
+                            <td>{c.proto.toUpperCase()}</td>
+                            <td className="col-num">{formatBytes(c.up)}</td>
+                            <td className="col-num">{formatBytes(c.down)}</td>
+                            <td className="col-num strong">{formatBytes(c.total)}</td>
+                            <td className="col-num">{formatPercent(c.total, detail.app.total)}</td>
+                            <td className="col-num">{c.activeMinutes} 分钟</td>
+                            <td>{f(c.firstMinute)} – {f(c.lastMinute)}</td>
+                          </tr>
+                        );
+                      })}
+                      {detailConnections.length === 0 && (
+                        <tr><td colSpan={9}><EmptyState title="没有匹配的远端地址" desc="换一个筛选词试试。" /></td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+            <h4 className="app-detail-heading">按{detail.range.granularity === 'hour' ? '小时' : '天'}分布</h4>
+            <div className="table-scroll app-detail-table-wrap">
+              <table className="data-table app-detail-table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th className="col-num">下载</th>
+                    <th className="col-num">上传</th>
+                    <th className="col-num">合计</th>
+                    <th className="col-num">代理</th>
+                    <th className="col-num">直连</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {detail.buckets.filter((b) => b.total > 0).map((b) => (
+                    <tr key={b.key}>
+                      <td>{b.label}</td>
+                      <td className="col-num">{formatBytes(b.down)}</td>
+                      <td className="col-num">{formatBytes(b.up)}</td>
+                      <td className="col-num strong">{formatBytes(b.total)}</td>
+                      <td className="col-num">{formatBytes((b.proxyUp ?? 0) + (b.proxyDown ?? 0))}</td>
+                      <td className="col-num">{formatBytes((b.directUp ?? 0) + (b.directDown ?? 0))}</td>
+                    </tr>
+                  ))}
+                  {detail.buckets.every((b) => b.total <= 0) && (
+                    <tr><td colSpan={6}><EmptyState title="当前时间范围没有该应用的流量" desc="换一个时间范围或数据来源看看。" /></td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <h4 className="app-detail-heading">流量最高的 30 个分钟记录（本软件实测）</h4>
+            {detail.minutes.length === 0 ? (
+              <EmptyState title="没有分钟级记录" desc="当前时间范围只有系统记录，系统记录只按小时回填。" />
+            ) : (
+              <div className="table-scroll app-detail-table-wrap">
+                <table className="data-table app-detail-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th className="col-num">下载</th>
+                      <th className="col-num">上传</th>
+                      <th className="col-num">合计</th>
+                      <th className="col-num">代理</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detail.minutes.map((m) => {
+                      const d = new Date(m.minute * 60000);
+                      const ts = `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                      return (
+                        <tr key={m.minute}>
+                          <td>{ts}</td>
+                          <td className="col-num">{formatBytes(m.down)}</td>
+                          <td className="col-num">{formatBytes(m.up)}</td>
+                          <td className="col-num strong">{formatBytes(m.total)}</td>
+                          <td className="col-num">{formatBytes(m.proxyUp + m.proxyDown)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : null}
+      </Modal>
 
       <Modal
         open={limitDialogOpen}

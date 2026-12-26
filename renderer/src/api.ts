@@ -1,4 +1,5 @@
 import type {
+  AppTrafficDetail,
   AppMeta,
   CaptureSummary,
   ClashStatus,
@@ -36,6 +37,7 @@ export interface VergeApi {
   restartCapture(): Promise<CaptureSummary>;
   getOverview(): Promise<Overview>;
   getTraffic(query: RangeQuery): Promise<TrafficSummary>;
+  getTrafficDetail(appId: string, query: RangeQuery): Promise<AppTrafficDetail | null>;
   getTrafficSeries(
     query: RangeQuery,
     appIds: string[],
@@ -94,6 +96,10 @@ const ns: VergeApi = window.netscope;
  */
 export const api: VergeApi = {
   ...ns,
+  getTrafficDetail: (appId: string, query: RangeQuery): Promise<AppTrafficDetail | null> => {
+    if (typeof ns.getTrafficDetail === 'function') return ns.getTrafficDetail(appId, query);
+    return Promise.reject(new Error('当前版本主进程尚未提供 getTrafficDetail 接口'));
+  },
   getHardware: (query: RangeQuery): Promise<HardwareSummary> => {
     if (typeof ns.getHardware === 'function') return ns.getHardware(query);
     return Promise.reject(new Error('当前版本主进程尚未提供 getHardware 接口'));

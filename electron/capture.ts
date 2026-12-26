@@ -577,6 +577,30 @@ export class CaptureService {
           })),
         );
       }
+      try {
+        const conn = await httpGetJson<{ now: number; connections: (string | number)[][] }>(
+          this.port,
+          `/connections?since=${since}`,
+          this.token,
+          2500,
+        );
+        if (Array.isArray(conn.connections) && conn.connections.length) {
+          this.db.upsertConnections(
+            conn.connections.map((c) => ({
+              appId: String(c[0]),
+              minute: Number(c[1]),
+              proto: String(c[2]),
+              remoteIp: String(c[3]),
+              remotePort: Number(c[4]) || 0,
+              up: Number(c[5]) || 0,
+              down: Number(c[6]) || 0,
+              isProxy: Number(c[7]) === 1,
+            })),
+          );
+        }
+      } catch {
+        /* connection details degrade independently from top-level traffic buckets */
+      }
       this.lastTrafficAt = Date.now();
     } catch {
       /* transient; health tick handles disconnects */

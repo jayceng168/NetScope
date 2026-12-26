@@ -167,9 +167,10 @@ export default function App() {
     };
   }, []);
 
-  // polling: live every 1s only on visible overview/live pages, overview every 3s only when visible
+  // polling: live every 1s only on visible overview/live pages; overview every 5s (20s while hidden)
   React.useEffect(() => {
     let alive = true;
+    let lastOverviewAt = 0;
     const loadLive = async () => {
       try {
         const d = await api.getLive();
@@ -203,6 +204,7 @@ export default function App() {
       }
     };
     const loadOverview = async () => {
+      lastOverviewAt = Date.now();
       try {
         const o = await api.getOverview();
         if (alive) setOverview(o);
@@ -219,9 +221,10 @@ export default function App() {
       if (!document.hidden && (page === 'overview' || page === 'live')) void loadLive();
     }, 1000);
     const t2 = window.setInterval(() => {
-      // 概览状态要能反映 capture.ready 的翻转：窗口隐藏/最小化时仍需少量轮询（3s 一次，代价很低）。
+      // 概览状态要能反映 capture.ready 的翻转；隐藏/最小化时降低到 20 秒一次。
+      if (document.hidden && Date.now() - lastOverviewAt < 20000) return;
       void loadOverview();
-    }, 3000);
+    }, 5000);
     const onVisibilityChange = () => {
       if (!document.hidden) refreshVisible();
     };

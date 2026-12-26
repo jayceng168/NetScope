@@ -128,6 +128,7 @@ internal static class Win
     public const uint WS_CLIPCHILDREN = 0x02000000;
     public const uint WS_EX_APPWINDOW = 0x00040000;
     public const uint WS_EX_TOOLWINDOW = 0x00000080;
+    public const uint WS_EX_TRANSPARENT = 0x00000020;
 
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;

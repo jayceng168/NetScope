@@ -93,6 +93,37 @@ export interface TrafficSummary {
   trafficSinceMinute?: number;
 }
 
+export interface AppTrafficDetailMinute {
+  minute: number;
+  up: number;
+  down: number;
+  total: number;
+  proxyUp: number;
+  proxyDown: number;
+}
+
+export interface AppTrafficDetail {
+  range: ResolvedRange;
+  app: TrafficApp;
+  buckets: TrafficBucket[];
+  minutes: AppTrafficDetailMinute[];
+  /** 按远端地址汇总的连接级流量去向（v1.2.4 起采集，旧历史没有此数据） */
+  connections: AppConnectionEndpoint[];
+}
+
+export interface AppConnectionEndpoint {
+  remoteIp: string;
+  remotePort: number;
+  proto: string;
+  isProxy: boolean;
+  up: number;
+  down: number;
+  total: number;
+  activeMinutes: number;
+  firstMinute: number;
+  lastMinute: number;
+}
+
 export interface PowerBucket {
   key: string;
   label: string;
@@ -637,7 +668,7 @@ export interface Overview {
   capture: CaptureSummary;
   clash: ClashStatus;
   settings: Settings;
-  storage: StorageStats;
+  storage?: StorageStats;
   trafficToday: TrafficSummary;
   powerToday: PowerSummary;
   hardware: HardwareSummary;

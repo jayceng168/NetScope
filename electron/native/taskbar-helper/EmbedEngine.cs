@@ -55,6 +55,11 @@ internal sealed class EmbedRecord
     public bool Detaching;
     public bool Desired;               // true between attach and detach (also true after a failed attach, for retry)
     public string LastEmitKey = "";
+    // Native hit-test transparency (WS_EX_TRANSPARENT), applied only to this
+    // taskbar-child window. Electron's own setIgnoreMouseEvents() must never
+    // be used for these re-parented child windows: its mouse-forwarding hook
+    // can crash the main process in a user32 callback (0xc000041d).
+    public bool ClickThrough;
 
     // v1.2 placement: caller requirements in physical px (0 => legacy defaults), chosen mode,
     // and the last computed result for status reporting.
@@ -203,6 +208,7 @@ internal sealed class EmbedEngine : IDisposable
             case "layout": CmdLayout(id, o); break;
             case "drag": CmdDrag(id, o); break;
             case "get": CmdGet(id, o); break;
+            case "clickthrough": CmdClickThrough(id, o); break;
             case "ping": Reply(id, true, null, x => x["pong"] = true); break;
             case "quit": Reply(id, true); _quit = true; break;
             default: Reply(id, false, "unknown cmd: " + cmd); break;
@@ -327,6 +333,7 @@ internal sealed class EmbedEngine : IDisposable
         }
         rec.Placement = attachPlacement;
         rec.ClearDragState();
+        if (o["clickThrough"] is JsonValue ctVal && ctVal.TryGetValue<bool>(out var ct)) rec.ClickThrough = ct;
 
         bool isReattach = rec.Status == EmbedStatus.Embedded || rec.Status == EmbedStatus.Embedding;
         var res = TryEmbed(rec, isReattach);
@@ -511,9 +518,32 @@ internal sealed class EmbedEngine : IDisposable
         Reply(id, true, null, x => x["state"] = StateJson(rec));
     }
 
+    private void CmdClickThrough(long id, JsonObject o)
+    {
+        string key = HandleKey(o);
+        if (!TryParseHwnd(key, out _)) { Reply(id, false, "invalid hwnd: " + key); return; }
+        if (!_records.TryGetValue(key, out var rec)) { Reply(id, false, "not attached: " + key); return; }
+        bool enabled = false;
+        if (o["enabled"] is JsonValue ev && ev.TryGetValue<bool>(out var b)) enabled = b;
+        rec.ClickThrough = enabled;
+        bool ok = ApplyClickThroughStyle(rec);
+        Reply(id, ok, ok ? null : "overlay window gone", x => FillState(x, rec));
+    }
+
+    /// <summary>Toggle WS_EX_TRANSPARENT on the embedded child without touching its other style bits.</summary>
+    private static bool ApplyClickThroughStyle(EmbedRecord rec)
+    {
+        if (!Win.IsWindow(rec.Hwnd)) return false;
+        long ex = Win.GetWindowLongPtr(rec.Hwnd, Win.GWL_EXSTYLE).ToInt64();
+        long target = rec.ClickThrough ? (ex | (long)Win.WS_EX_TRANSPARENT) : (ex & ~(long)Win.WS_EX_TRANSPARENT);
+        if (target != ex) Win.SetWindowLongPtr(rec.Hwnd, Win.GWL_EXSTYLE, new IntPtr(target));
+        return true;
+    }
+
     private JsonObject StateJson(EmbedRecord r)
     {
         var s = new JsonObject { ["status"] = r.Status.ToString().ToLowerInvariant() };
+        s["clickThrough"] = r.ClickThrough;
         if (!string.IsNullOrEmpty(r.Reason)) s["reason"] = r.Reason;
         if (!string.IsNullOrEmpty(r.ReasonCode)) s["reasonCode"] = r.ReasonCode;
         if (r.Status == EmbedStatus.Embedded && !r.Rect.IsEmpty)
@@ -532,6 +562,7 @@ internal sealed class EmbedEngine : IDisposable
     private static void FillState(JsonObject x, EmbedRecord rec)
     {
         x["status"] = rec.Status.ToString().ToLowerInvariant();
+        x["clickThrough"] = rec.ClickThrough;
         if (!string.IsNullOrEmpty(rec.Reason)) x["reason"] = rec.Reason;
         if (!string.IsNullOrEmpty(rec.ReasonCode)) x["reasonCode"] = rec.ReasonCode;
         if (rec.Status == EmbedStatus.Embedded && !rec.Rect.IsEmpty)
@@ -769,6 +800,7 @@ internal sealed class EmbedEngine : IDisposable
             long ex = Win.GetWindowLongPtr(hwnd, Win.GWL_EXSTYLE).ToInt64();
             long newSt = (st | Win.WS_CHILD) & ~((long)Win.WS_POPUP);
             long newEx = ex & ~((long)Win.WS_EX_APPWINDOW);
+            if (rec.ClickThrough) newEx |= (long)Win.WS_EX_TRANSPARENT; else newEx &= ~(long)Win.WS_EX_TRANSPARENT;
 
             Win.SetWindowLongPtr(hwnd, Win.GWL_STYLE, new IntPtr(newSt));
             Win.SetWindowLongPtr(hwnd, Win.GWL_EXSTYLE, new IntPtr(newEx));
@@ -782,6 +814,8 @@ internal sealed class EmbedEngine : IDisposable
                 return false;
             }
         }
+
+        if (!ApplyClickThroughStyle(rec)) { fail = "overlay window gone"; return false; }
 
         // Convert screen coords of the slot to client coords of the taskbar.
         if (!SetAtSlot(rec, tray, slot, out fail)) return false;
@@ -856,6 +890,7 @@ internal sealed class EmbedEngine : IDisposable
         rec.Detaching = true;
         rec.Desired = false;
         rec.ClearDragState();
+        rec.ClickThrough = false;
         try
         {
             if (rec.StyleSaved && Win.IsWindow(rec.Hwnd) && !RestoreOriginal(rec))

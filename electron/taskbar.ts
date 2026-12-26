@@ -43,6 +43,7 @@ export interface TaskbarEmbedState {
   reasonCode?: TaskbarReasonCode;
   slot?: string;
   placement?: TaskbarPlacement;
+  clickThrough?: boolean;
 }
 
 export interface AttachOverlayOptions {
@@ -54,6 +55,8 @@ export interface AttachOverlayOptions {
   minWidth?: number;
   minHeight?: number;
   placement?: TaskbarPlacement;
+  /** Native WS_EX_TRANSPARENT hit-test pass-through for the embedded child window. */
+  clickThrough?: boolean;
 }
 
 export interface TaskbarLayoutResult {
@@ -205,6 +208,7 @@ interface HelperReply {
   reasonCode?: TaskbarReasonCode;
   slot?: string;
   placement?: TaskbarPlacement;
+  clickThrough?: boolean;
 }
 
 interface PendingRequest {
@@ -319,6 +323,7 @@ function stateFromReply(rep: HelperReply): TaskbarEmbedState | null {
   if (rep.rect) out.rect = rep.rect;
   if (rep.slot) out.slot = rep.slot;
   if (rep.placement) out.placement = rep.placement;
+  if (typeof rep.clickThrough === 'boolean') out.clickThrough = rep.clickThrough;
   return out;
 }
 
@@ -551,6 +556,7 @@ export async function attachOverlayToTaskbar(handle: Buffer | number, opts: Atta
     if (opts.minWidth !== undefined) payload.minWidth = Math.round(opts.minWidth);
     if (opts.minHeight !== undefined) payload.minHeight = Math.round(opts.minHeight);
     if (opts.placement !== undefined) payload.placement = opts.placement;
+    if (opts.clickThrough !== undefined) payload.clickThrough = opts.clickThrough === true;
     const reply = await request(session, payload);
     const state = stateFromReply(reply);
     if (state) recordState(key, state, true);
@@ -661,6 +667,28 @@ export async function setTaskbarOverlayPlacement(
   placement: TaskbarPlacement,
 ): Promise<TaskbarLayoutResult> {
   return setTaskbarOverlayLayout(handle, { placement });
+}
+
+/**
+ * Use the helper's native WS_EX_TRANSPARENT style for click-through instead of
+ * Electron's win.setIgnoreMouseEvents(). On a child window re-parented into the
+ * taskbar, Electron's mouse-forwarding hook is unsafe (0xc000041d crash).
+ */
+export async function setTaskbarOverlayClickThrough(
+  handle: Buffer | number,
+  enabled: boolean,
+): Promise<{ ok: boolean; reason?: string }> {
+  const key = handleToKey(handle);
+  if (!key) return { ok: false, reason: 'invalid overlay handle (expected Buffer or positive number)' };
+  try {
+    const session = await ensureSession();
+    const reply = await request(session, { cmd: 'clickthrough', handle: key, enabled: enabled === true });
+    const state = stateFromReply(reply);
+    if (state) recordState(key, { ...state, clickThrough: enabled === true }, false);
+    return reply.ok ? { ok: true } : { ok: false, reason: reply.reason ?? 'taskbar clickthrough failed' };
+  } catch (e) {
+    return { ok: false, reason: reasonOf(e) };
+  }
 }
 
 export async function beginTaskbarOverlayDrag(

@@ -151,6 +151,7 @@ export class TrafficLimitService {
   private errors = new Map<string, string>();
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
+  private reconcileChain: Promise<void> = Promise.resolve();
 
   constructor(private readonly filePath: string, private readonly db: AppDatabase) {
     this.load();
@@ -204,21 +205,22 @@ export class TrafficLimitService {
     const now = new Date();
     const statuses: TrafficLimitStatus[] = this.rules.map((rule) => {
       const used = this.usageForRule(rule);
-      const exceeded = rule.quotaBytes != null && used >= rule.quotaBytes;
-      let speedApplied = true;
-      let blocked = false;
-      for (let i = 0; i < rule.appIds.length; i++) {
-        const k = `${rule.id}|${i}`;
-        if (rule.speedBps != null && !this.speedApplied.has(k)) speedApplied = false;
-        if (this.blockApplied.has(k)) blocked = true;
-      }
+      const activeNow = isRuleActive(rule, now);
+      const exceeded = activeNow && rule.quotaBytes != null && used >= rule.quotaBytes;
+      const blocked = activeNow && rule.appIds.some((_, i) => this.blockApplied.has(`${rule.id}|${i}`));
+      const speedApplied =
+        activeNow &&
+        !exceeded &&
+        rule.speedBps != null &&
+        rule.appIds.length > 0 &&
+        rule.appIds.every((_, i) => this.speedApplied.has(`${rule.id}|${i}`));
       const errs = rule.appIds.map((_, i) => this.errors.get(`${rule.id}|${i}`)).filter(Boolean);
       return {
         id: rule.id,
-        activeNow: isRuleActive(rule, now),
+        activeNow,
         quotaUsedBytes: used,
         quotaExceeded: exceeded,
-        speedApplied: rule.speedBps != null ? speedApplied : false,
+        speedApplied,
         blocked,
         error: errs.length ? (errs[0] as string) : null,
       };
@@ -262,12 +264,21 @@ export class TrafficLimitService {
     return { speed, block };
   }
 
-  /** 对齐期望状态：新增/更新应用，撤销不再需要的规则。 */
-  async reconcile(force = false): Promise<void> {
-    if (this.ticking) return;
+  /** 对齐期望状态：新增/更新应用，撤销不再需要的规则。调用会排队串行执行。 */
+  reconcile(force = false): Promise<void> {
+    const task = this.reconcileChain.then(() => this.reconcileOnce(force));
+    this.reconcileChain = task.catch(() => undefined);
+    return task;
+  }
+
+  private async reconcileOnce(force: boolean): Promise<void> {
     this.ticking = true;
     try {
       const { speed, block } = this.desiredFor(new Date());
+      const desiredKeys = new Set([...speed.keys(), ...block.keys()]);
+      for (const k of [...this.errors.keys()]) {
+        if (!desiredKeys.has(k)) this.errors.delete(k);
+      }
       for (const [key, cur] of [...this.speedApplied]) {
         if (!speed.has(key) || force || speed.get(key)!.signature !== cur.signature) {
           await this.removeSpeed(cur);
@@ -301,7 +312,7 @@ export class TrafficLimitService {
     const script =
       `$ErrorActionPreference='Stop'; ` +
       `Get-NetQosPolicy -Name ${psq(item.name)} -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Remove-NetQosPolicy -Confirm:$false -ErrorAction SilentlyContinue; ` +
-      `New-NetQosPolicy -Name ${psq(item.name)} -AppPathNameMatchCondition ${psq(item.path)} -ThrottleRateActionBitsPerSecond ${Number(item.signature.split('|')[0])} -PolicyStore ActiveStore -Confirm:$false | Out-Null`;
+      `New-NetQosPolicy -Name ${psq(item.name)} -AppPathNameMatchCondition ${psq(item.path)} -ThrottleRateActionBitsPerSecond ${Number(item.signature.split('|')[0]) * 8} -PolicyStore ActiveStore -Confirm:$false | Out-Null`;
     const r = await runPowerShell(script);
     if (!r.ok) this.errors.set(item.key, r.error ?? '设置速度限制失败');
     else this.errors.delete(item.key);

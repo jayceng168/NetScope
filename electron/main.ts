@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, Tray, Menu, nativeImage, shell, screen } from 'electron';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { AppDatabase, HardwareSummary, RangeQuery, retentionCutoffMinute, resolveRange } from './db';
 import { CaptureService } from './capture';
 import { ProxySoftwareClient } from './proxy';
@@ -14,6 +15,7 @@ import {
   endTaskbarOverlayDrag,
   moveTaskbarOverlayDrag,
   onTaskbarState,
+  setTaskbarOverlayClickThrough,
   setTaskbarOverlayLayout,
   type TaskbarEmbedState,
   type TaskbarLayoutResult,
@@ -361,6 +363,106 @@ function overlayUsesFloatingWindow(): boolean {
 }
 
 let taskbarEditTimer: ReturnType<typeof setTimeout> | null = null;
+let taskbarClickThroughSent: { handle: string; value: boolean } | null = null;
+let crashWatchdog: ChildProcess | null = null;
+
+function crashGuardFile(): string {
+  return path.join(app.getPath('userData'), 'crash-guard.log');
+}
+
+function logCrashGuard(message: string): void {
+  try {
+    fs.appendFileSync(crashGuardFile(), `${new Date().toISOString()} ${message}\n`);
+  } catch {
+    /* ignore */
+  }
+}
+
+function crashGuardBootFile(): string {
+  return path.join(app.getPath('userData'), 'crash-guard-boots.json');
+}
+
+function recordCrashGuardBoot(): void {
+  try {
+    const now = Date.now();
+    let list: number[] = [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(crashGuardBootFile(), 'utf8'));
+      if (Array.isArray(raw)) list = raw.filter((x): x is number => typeof x === 'number' && now - x < 120000);
+    } catch {
+      /* first run */
+    }
+    list.push(now);
+    fs.writeFileSync(crashGuardBootFile(), JSON.stringify(list.slice(-20)), 'utf8');
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 独立看门狗：主进程异常退出（例如原生崩溃）后 1 秒内重新拉起 NetScope。
+ * 正常退出会在 shutdown() 中先 kill 掉这个子进程，所以不会误重启。
+ * 只使用 ELECTRON_RUN_AS_NODE 的纯 Node 子进程，不创建任何窗口。
+ */
+const CRASH_WATCHDOG_SOURCE = [
+  "const fs = require('node:fs');",
+  "const { spawn } = require('node:child_process');",
+  'const pid = Number(process.argv[1]);',
+  'const exe = process.argv[2];',
+  'const bootFile = process.argv[3];',
+  'const args = process.argv.slice(4);',
+  'const timer = setInterval(() => {',
+  '  try { process.kill(pid, 0); }',
+  '  catch {',
+  '    clearInterval(timer);',
+  '    let recent = [];',
+  '    try { recent = JSON.parse(fs.readFileSync(bootFile, "utf8")).filter((x) => Date.now() - x < 120000); } catch {}',
+  '    if (recent.length < 5) {',
+  '      try {',
+  '        const env = Object.assign({}, process.env);',
+  '        delete env.ELECTRON_RUN_AS_NODE;',
+  '        const c = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true, env });',
+  '        c.unref();',
+  '      } catch {}',
+  '    }',
+  '    process.exit(0);',
+  '  }',
+  '}, 1000);',
+].join('\n');
+
+function startCrashWatchdog(): void {
+  if (process.env.NETSCOPE_DISABLE_WATCHDOG === '1') return;
+  if (crashWatchdog) return;
+  try {
+    recordCrashGuardBoot();
+    crashWatchdog = spawn(
+      process.execPath,
+      ['-e', CRASH_WATCHDOG_SOURCE, String(process.pid), process.execPath, crashGuardBootFile(), ...process.argv.slice(1)],
+      { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } },
+    );
+    crashWatchdog.unref();
+    crashWatchdog.on('exit', () => { crashWatchdog = null; });
+    logCrashGuard('watchdog started');
+  } catch (e) {
+    crashWatchdog = null;
+    logCrashGuard(`watchdog start failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+function stopCrashWatchdog(): void {
+  try {
+    if (crashWatchdog) crashWatchdog.kill();
+  } catch {
+    /* ignore */
+  }
+  crashWatchdog = null;
+  // 正常退出会清掉短时间启动计数，避免正常重启占用“连续崩溃”的额度。
+  try {
+    fs.rmSync(crashGuardBootFile(), { force: true });
+  } catch {
+    /* ignore */
+  }
+}
 
 function finishTaskbarEdit(): void {
   if (!taskbarEditTimer) return;
@@ -389,11 +491,33 @@ function applyOverlayWindowInteraction(win: BrowserWindow, floatingLayout = over
     taskbarEditTimer = null;
   }
   const clickThrough = settings.overlay.locked || (!floatingLayout && !taskbarEditTimer);
+  if (floatingLayout) {
+    try {
+      // Let Windows route both buttons directly to Explorer or the underlying app.
+      win.setIgnoreMouseEvents(clickThrough);
+    } catch {
+      /* ignore transient window teardown */
+    }
+    return;
+  }
+  // 不能对已 SetParent 的任务栏子窗口调用 Electron 的 setIgnoreMouseEvents：
+  // Chromium 的鼠标转发钩子在这类被重新挂接的窗口上会在 user32 回调里崩溃
+  // （0xc000041d，v1.2.2 三次 Application Error）。改用 helper 对该 HWND 设置
+  // 原生 WS_EX_TRANSPARENT 样式，命中测试直接穿透到下层应用/任务栏。
+  const handle = overlayHost.attachedHandle;
+  if (!handle) return;
+  if (taskbarClickThroughSent && taskbarClickThroughSent.handle === handle && taskbarClickThroughSent.value === clickThrough) return;
+  taskbarClickThroughSent = { handle, value: clickThrough };
   try {
-    // Let Windows route both buttons directly to Explorer or the underlying app.
-    win.setIgnoreMouseEvents(clickThrough);
+    void setTaskbarOverlayClickThrough(win.getNativeWindowHandle(), clickThrough).then((r) => {
+      if (!r.ok && taskbarClickThroughSent && taskbarClickThroughSent.handle === handle && taskbarClickThroughSent.value === clickThrough) {
+        taskbarClickThroughSent = null;
+      }
+    }).catch(() => {
+      if (taskbarClickThroughSent && taskbarClickThroughSent.handle === handle) taskbarClickThroughSent = null;
+    });
   } catch {
-    /* ignore transient window teardown */
+    taskbarClickThroughSent = null;
   }
 }
 
@@ -1422,6 +1546,7 @@ function overlayTaskbarEmbeddedSuccess(
     overlayHost.embeddedRect = dip;
     overlayHost.rect = dip;
   }
+  if (overlayWindow && !overlayWindow.isDestroyed()) applyOverlayWindowInteraction(overlayWindow, false);
 }
 
 /**
@@ -1541,6 +1666,7 @@ function attachOverlayTaskbar(win: BrowserWindow, seq: number): void {
     return;
   }
   overlayHost.attachedHandle = hstr;
+  taskbarClickThroughSent = null;
   overlayHost.taskbarStatus = 'embedding';
   overlayHost.taskbarReason = null;
   overlayHost.taskbarReasonCode = null;
@@ -1687,6 +1813,7 @@ function destroyOverlayWindow(): void {
   overlayHost.recommendedSize = null;
   overlayHost.embeddedRect = null;
   overlayHost.attachedHandle = null;
+  taskbarClickThroughSent = null;
   overlayHost.rect = null;
   overlayHost.contentSize = null;
   overlayHost.lastMode = null;
@@ -1910,6 +2037,7 @@ function createOverlayWindow(fallbackReason: string | null = null): void {
   overlayHost.interaction = 'idle';
   overlayHost.embeddedRect = null;
   overlayHost.attachedHandle = null;
+  taskbarClickThroughSent = null;
   overlayHost.lastAttachedSize = '';
   const floatLayout = fallbackReason !== null || settings.overlay.mode !== 'taskbar';
   const bounds = fallbackReason !== null
@@ -2015,6 +2143,7 @@ function createOverlayWindow(fallbackReason: string | null = null): void {
     overlayHost.recommendedSize = null;
     overlayHost.embeddedRect = null;
     overlayHost.attachedHandle = null;
+    taskbarClickThroughSent = null;
     overlayHost.rect = null;
     overlayHost.lastMode = null;
     overlayHost.lastAttachedSize = '';
@@ -2380,7 +2509,6 @@ function registerIpc(): void {
       capture: capture.getSummary(),
       clash: proxyClient.getStatus(),
       settings,
-      storage: db.getStorageStats(),
       trafficToday: db.getTrafficSummary(range, 60, settings.readSystemRecords),
       powerToday: db.getPowerSummary(range, 60),
       hardware: hardwareSummaryFor(range),
@@ -2399,6 +2527,12 @@ function registerIpc(): void {
     const range = resolveRangeFromQuery(query);
     const ids = (appIds || []).filter((x) => typeof x === 'string').slice(0, 8);
     return { range, series: db.getTrafficSeries(range, ids, settings.readSystemRecords) };
+  });
+
+  ipcMain.handle('data:trafficDetail', (_e, appId: string, query: RangeQuery) => {
+    if (typeof appId !== 'string' || !appId) return null;
+    const range = resolveRangeFromQuery(query);
+    return db.getAppTrafficDetail(appId, range, settings.readSystemRecords);
   });
 
   ipcMain.handle('data:power', (_e, query: RangeQuery) => {
@@ -2481,6 +2615,7 @@ function updateTray(): void {
 }
 
 async function shutdown(): Promise<void> {
+  stopCrashWatchdog();
   saveSettings();
   settingsWritesClosed = true;
   try {
@@ -2544,6 +2679,19 @@ if (!gotLock) {
     limitService.start(5000);
     pruneTimer = setInterval(() => pruneNow(), 30 * 60 * 1000);
     trayTimer = setInterval(() => updateTray(), 10000);
+    startCrashWatchdog();
+    process.on('uncaughtException', (err) => {
+      logCrashGuard(`uncaughtException: ${err?.stack || err}`);
+    });
+    process.on('unhandledRejection', (reason) => {
+      logCrashGuard(`unhandledRejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`);
+    });
+    app.on('render-process-gone', (_event, _wc, details) => {
+      logCrashGuard(`render-process-gone: ${details.reason} exitCode=${details.exitCode}`);
+    });
+    app.on('child-process-gone', (_event, details) => {
+      logCrashGuard(`child-process-gone: ${details.type} ${details.reason} exitCode=${details.exitCode}`);
+    });
   });
 
   app.on('activate', () => showMainWindow());
