@@ -2,6 +2,8 @@ import { app, BrowserWindow, dialog, ipcMain, Tray, Menu, nativeImage, shell, sc
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { monitorEventLoopDelay, PerformanceObserver } from 'node:perf_hooks';
+import { Session as InspectorSession } from 'node:inspector';
 import { AppDatabase, HardwareSummary, RangeQuery, retentionCutoffMinute, resolveRange } from './db';
 import { CaptureService } from './capture';
 import { ProxySoftwareClient } from './proxy';
@@ -365,6 +367,7 @@ function overlayUsesFloatingWindow(): boolean {
 let taskbarEditTimer: ReturnType<typeof setTimeout> | null = null;
 let taskbarClickThroughSent: { handle: string; value: boolean } | null = null;
 let crashWatchdog: ChildProcess | null = null;
+let crashHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
 function crashGuardFile(): string {
   return path.join(app.getPath('userData'), 'crash-guard.log');
@@ -380,6 +383,18 @@ function logCrashGuard(message: string): void {
 
 function crashGuardBootFile(): string {
   return path.join(app.getPath('userData'), 'crash-guard-boots.json');
+}
+
+function crashGuardHeartbeatFile(): string {
+  return path.join(app.getPath('userData'), 'crash-guard-heartbeat');
+}
+
+function touchCrashGuardHeartbeat(): void {
+  try {
+    fs.writeFileSync(crashGuardHeartbeatFile(), String(Date.now()), 'utf8');
+  } catch {
+    /* ignore */
+  }
 }
 
 function recordCrashGuardBoot(): void {
@@ -410,23 +425,39 @@ const CRASH_WATCHDOG_SOURCE = [
   'const pid = Number(process.argv[1]);',
   'const exe = process.argv[2];',
   'const bootFile = process.argv[3];',
-  'const args = process.argv.slice(4);',
-  'const timer = setInterval(() => {',
-  '  try { process.kill(pid, 0); }',
-  '  catch {',
-  '    clearInterval(timer);',
-  '    let recent = [];',
-  '    try { recent = JSON.parse(fs.readFileSync(bootFile, "utf8")).filter((x) => Date.now() - x < 120000); } catch {}',
-  '    if (recent.length < 5) {',
-  '      try {',
-  '        const env = Object.assign({}, process.env);',
-  '        delete env.ELECTRON_RUN_AS_NODE;',
-  '        const c = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true, env });',
-  '        c.unref();',
-  '      } catch {}',
-  '    }',
-  '    process.exit(0);',
+  'const heartbeatFile = process.argv[4];',
+  'const args = process.argv.slice(5);',
+  'let lastWake = Date.now();',
+  'let staleCount = 0;',
+  'let fired = false;',
+  'const spawnNow = () => {',
+  '  let recent = [];',
+  '  try { recent = JSON.parse(fs.readFileSync(bootFile, "utf8")).filter((x) => Date.now() - x < 120000); } catch {}',
+  '  if (recent.length < 5) {',
+  '    try {',
+  '      const env = Object.assign({}, process.env);',
+  '      delete env.ELECTRON_RUN_AS_NODE;',
+  '      const c = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true, env });',
+  '      c.unref();',
+  '      try { fs.appendFileSync(bootFile.replace("crash-guard-boots.json", "crash-guard.log"), new Date().toISOString() + " watchdog respawn\\n"); } catch {}',
+  '    } catch {}',
   '  }',
+  '};',
+  'const timer = setInterval(() => {',
+  '  if (fired) return;',
+  '  const now = Date.now();',
+  '  if (now - lastWake > 5000) { lastWake = now; return; }',
+  '  lastWake = now;',
+  '  let alive = true;',
+  '  try { process.kill(pid, 0); } catch { alive = false; }',
+  '  let stale = false;',
+  '  try { stale = now - fs.statSync(heartbeatFile).mtimeMs > 45000; } catch {}',
+  '  if (alive && stale) staleCount += 1; else staleCount = 0;',
+  '  if (alive && staleCount < 3) return;',
+  '  fired = true;',
+  '  clearInterval(timer);',
+  '  if (alive) { try { process.kill(pid, "SIGKILL"); } catch {} }',
+  '  setTimeout(() => { spawnNow(); process.exit(0); }, 400);',
   '}, 1000);',
 ].join('\n');
 
@@ -435,9 +466,13 @@ function startCrashWatchdog(): void {
   if (crashWatchdog) return;
   try {
     recordCrashGuardBoot();
+    touchCrashGuardHeartbeat();
+    if (crashHeartbeatTimer) clearInterval(crashHeartbeatTimer);
+    crashHeartbeatTimer = setInterval(touchCrashGuardHeartbeat, 2000);
+    crashHeartbeatTimer.unref();
     crashWatchdog = spawn(
       process.execPath,
-      ['-e', CRASH_WATCHDOG_SOURCE, String(process.pid), process.execPath, crashGuardBootFile(), ...process.argv.slice(1)],
+      ['-e', CRASH_WATCHDOG_SOURCE, String(process.pid), process.execPath, crashGuardBootFile(), crashGuardHeartbeatFile(), ...process.argv.slice(1)],
       { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } },
     );
     crashWatchdog.unref();
@@ -450,6 +485,8 @@ function startCrashWatchdog(): void {
 }
 
 function stopCrashWatchdog(): void {
+  if (crashHeartbeatTimer) clearInterval(crashHeartbeatTimer);
+  crashHeartbeatTimer = null;
   try {
     if (crashWatchdog) crashWatchdog.kill();
   } catch {
@@ -459,6 +496,11 @@ function stopCrashWatchdog(): void {
   // 正常退出会清掉短时间启动计数，避免正常重启占用“连续崩溃”的额度。
   try {
     fs.rmSync(crashGuardBootFile(), { force: true });
+  } catch {
+    /* ignore */
+  }
+  try {
+    fs.rmSync(crashGuardHeartbeatFile(), { force: true });
   } catch {
     /* ignore */
   }
@@ -630,7 +672,7 @@ function createWindow(): void {
   mainWindow.on('unmaximize', () => mainWindow?.webContents.send('win:maximized', false));
   mainWindow.on('show', () => capture?.setActive(true));
   mainWindow.on('hide', () => {
-    if (!settings.overlay.enabled) capture?.setActive(false);
+    capture?.setActive(false);
   });
   mainWindow.on('close', (e) => {
     if (isQuitting) return;
@@ -1365,43 +1407,87 @@ function computeOverlayBounds(): OverlayRect {
   }
 }
 
+interface OverlaySlowCache {
+  at: number;
+  fromMinute: number;
+  toMinute: number;
+  readSystemRecords: boolean;
+  trafficTotal: number;
+  trafficUp: number;
+  trafficDown: number;
+  todayPowerWh: number | null;
+}
+let overlaySlowCache: OverlaySlowCache | null = null;
+const OVERLAY_SLOW_TTL_MS = 120000;
+
 function buildOverlayData(): Record<string, unknown> {
+  const __t0 = performance.now();
   let trafficTotal = 0;
   let trafficUp = 0;
   let trafficDown = 0;
   let todayPowerWh: number | null = null;
   try {
     const range = resolveRange({ preset: 'today' }, settings.retentionDays);
-    const t = db.getTrafficSummary(range, 1, settings.readSystemRecords);
-    trafficTotal = t.total;
-    trafficUp = t.totalUp;
-    trafficDown = t.totalDown;
-    const hw = hardwareSummaryFor(range);
-    let pWh = hw.totalWh;
-    if (!(pWh > 0)) {
-      try {
-        pWh = db.getPowerSummary(range, 1).totalMj / 3600000;
-      } catch {
-        /* keep 0 */
+    const now = Date.now();
+    if (
+      overlaySlowCache &&
+      now - overlaySlowCache.at < OVERLAY_SLOW_TTL_MS &&
+      overlaySlowCache.fromMinute === range.fromMinute &&
+      overlaySlowCache.toMinute === range.toMinute &&
+      overlaySlowCache.readSystemRecords === settings.readSystemRecords
+    ) {
+      trafficTotal = overlaySlowCache.trafficTotal;
+      trafficUp = overlaySlowCache.trafficUp;
+      trafficDown = overlaySlowCache.trafficDown;
+      todayPowerWh = overlaySlowCache.todayPowerWh;
+    } else {
+      const t = db.getTrafficSummary(range, 1, settings.readSystemRecords);
+      trafficTotal = t.total;
+      trafficUp = t.totalUp;
+      trafficDown = t.totalDown;
+      const hw = hardwareSummaryFor(range);
+      let pWh = hw.totalWh;
+      if (!(pWh > 0)) {
+        try {
+          pWh = db.getPowerSummary(range, 1).totalMj / 3600000;
+        } catch {
+          /* keep 0 */
+        }
       }
+      todayPowerWh = Number.isFinite(pWh) ? pWh : null;
+      overlaySlowCache = {
+        at: now,
+        fromMinute: range.fromMinute,
+        toMinute: range.toMinute,
+        readSystemRecords: settings.readSystemRecords,
+        trafficTotal,
+        trafficUp,
+        trafficDown,
+        todayPowerWh,
+      };
     }
-    todayPowerWh = Number.isFinite(pWh) ? pWh : null;
   } catch {
     /* keep defaults */
   }
-  const live = capture.getLiveEnriched();
-  const sensors = (live?.hardware?.sensors ?? {}) as Record<string, unknown>;
-  const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const live = capture.getOverlayMetrics();
+  const __ms = Math.round((performance.now() - __t0) * 10) / 10;
+  if (process.env.NETSCOPE_DEBUG_OVERLAY_TIMING === '1') {
+    try {
+      fs.appendFileSync(path.join(app.getPath('userData'), 'overlay-timing.log'), `${Date.now()} ${__ms}ms\n`);
+    } catch {
+      /* ignore */
+    }
+  }
   return {
     now: Date.now(),
-    cpu: num(live?.cpu?.totalPercent),
-    memPercent: num(sensors.memoryUsagePercent),
-    memUsedGb: num(sensors.memoryUsedGb),
-    memTotalGb: num(sensors.memoryTotalGb),
-    gpu: num(sensors.gpuUtilPercent),
-    powerWatts: num(live?.hardware?.totalWatts),
-    upRate: live?.totalUpRate ?? 0,
-    downRate: live?.totalDownRate ?? 0,
+    cpu: live?.cpu ?? null,
+    memPercent: live?.memPercent ?? null,
+    memUsedGb: live?.memUsedGb ?? null,
+    memTotalGb: live?.memTotalGb ?? null,
+    gpu: live?.gpu ?? null,
+    powerWatts: live?.powerWatts ?? null,
+    upRate: live?.upRate ?? 0,
+    downRate: live?.downRate ?? 0,
     todayTraffic: trafficTotal,
     todayTrafficUp: trafficUp,
     todayTrafficDown: trafficDown,
@@ -1420,28 +1506,38 @@ function sendOverlayConfig(): void {
 }
 
 function pushOverlayData(): void {
+  const __pushT0 = performance.now();
   // 拖动期间每秒的多项 DB 查询会阻塞主线程并让拖动抖动：暂停数据刷新，结束后立刻补一帧。
   if (overlayFloatGesture || overlayTaskbarGesture || overlayTaskbarGestureStarting) return;
-  if (overlayWindow && !overlayWindow.isDestroyed()) {
+  const hasOverlay = Boolean(overlayWindow && !overlayWindow.isDestroyed());
+  // 主窗口的悬浮窗配置页「实时预览」用同一份真实数据。只有主窗口真正可见时才发：
+  // 隐藏/托盘/--silent 时也每秒 build 两次是白白耗 CPU（每份含 3 次 DB 汇总）。
+  const hasVisibleMain = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+  if (!hasOverlay && !hasVisibleMain) return;
+  const payload = buildOverlayData();
+  if (hasOverlay) {
     try {
-      overlayWindow.webContents.send('overlay:data', buildOverlayData());
+      overlayWindow!.webContents.send('overlay:data', payload);
     } catch {
       /* ignore transient send errors */
     }
   }
-  // 主窗口的悬浮窗配置页「实时预览」用同一份真实数据：只给到设置页需要的（广播即可，量小）。
-  try {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('overlay:data', buildOverlayData());
+  if (hasVisibleMain) {
+    try {
+      mainWindow!.webContents.send('overlay:data', payload);
+    } catch {
+      /* ignore */
     }
-  } catch {
-    /* ignore */
+  }
+  if (process.env.NETSCOPE_DEBUG_OVERLAY_TIMING === '1') {
+   	try { fs.appendFileSync(path.join(app.getPath('userData'), 'overlay-timing.log'), `${Date.now()} push ${Math.round((performance.now() - __pushT0) * 10) / 10}ms\n`); } catch { /* ignore */ }
   }
 }
 
 function startOverlayTicker(): void {
   if (overlayTimer) return;
-  overlayTimer = setInterval(() => pushOverlayData(), 1000);
+  // 悬浮窗 1 秒刷新会让 GPU/renderer 持续重绘（实测整机约 1.5%）；2 秒足够“实时”。
+  overlayTimer = setInterval(() => pushOverlayData(), 2000);
 }
 
 function stopOverlayTicker(): void {
@@ -1853,7 +1949,10 @@ function syncOverlayWindow(): void {
     overlayHost.minSize = null;
     overlayHost.recommendedSize = null;
   }
-  capture?.setActive(Boolean(settings.overlay.enabled) || Boolean(mainWindow && mainWindow.isVisible()));
+  // “活动”只代表主窗口正在前台被看：悬浮窗只是读数的轻量消费者，不应把整套
+  // 1 秒级全量采样（CPU 枚举 / LHM 传感器）一直留在 active。主窗口隐藏时走
+  // capture.ts 的降频路径，由悬浮窗 ticker 单独刷新。
+  capture?.setActive(Boolean(mainWindow && mainWindow.isVisible()));
   if (!settings.overlay.enabled) {
     if (overlayWindow) destroyOverlayWindow();
     pushOverlayStatus();
@@ -2598,12 +2697,13 @@ function registerIpc(): void {
 }
 
 function updateTray(): void {
+  const __updT0 = performance.now();
   if (!tray) return;
-  const live = capture.getLiveEnriched();
+  const live = capture.getOverlayMetrics();
   let tip = 'NetScope';
   if (capture.ready && live) {
-    const sysProxy = live.systemProxy?.enabled && live.systemProxy.server ? `系统代理 ${live.systemProxy.server}` : '直连';
-    tip = `NetScope · ${sysProxy}\n↓ ${formatBytes(live.totalDownRate)}/s  ↑ ${formatBytes(live.totalUpRate)}/s`;
+    const sysProxy = live.systemProxyEnabled && live.systemProxyServer ? `系统代理 ${live.systemProxyServer}` : '直连';
+    tip = `NetScope · ${sysProxy}\n↓ ${formatBytes(live.downRate)}/s  ↑ ${formatBytes(live.upRate)}/s`;
   } else if (capture.error) {
     tip = `NetScope\n${capture.error}`;
   }
@@ -2611,6 +2711,9 @@ function updateTray(): void {
     tray.setToolTip(tip.slice(0, 120));
   } catch {
     /* ignore */
+  }
+  if (process.env.NETSCOPE_DEBUG_OVERLAY_TIMING === '1') {
+    try { fs.appendFileSync(path.join(app.getPath('userData'), 'overlay-timing.log'), `${Date.now()} tray ${Math.round((performance.now() - __updT0) * 10) / 10}ms\n`); } catch { /* ignore */ }
   }
 }
 
@@ -2680,17 +2783,56 @@ if (!gotLock) {
     pruneTimer = setInterval(() => pruneNow(), 30 * 60 * 1000);
     trayTimer = setInterval(() => updateTray(), 10000);
     startCrashWatchdog();
+    if (process.env.NETSCOPE_DEBUG_OVERLAY_TIMING === '1') {
+      const eld = monitorEventLoopDelay({ resolution: 20 });
+      eld.enable();
+      const gcObs = new PerformanceObserver((list) => {
+        try {
+          for (const e of list.getEntries()) {
+            fs.appendFileSync(path.join(app.getPath('userData'), 'overlay-timing.log'), `${Date.now()} gc ${Math.round(e.duration * 10) / 10}ms\n`);
+          }
+        } catch { /* ignore */ }
+      });
+      gcObs.observe({ entryTypes: ['gc'] });
+      setInterval(() => {
+        try { fs.appendFileSync(path.join(app.getPath('userData'), 'overlay-timing.log'), `${Date.now()} eld max=${Math.round(eld.max / 1e6 * 10) / 10}ms mean=${Math.round(eld.mean / 1e6 * 10) / 10}ms\n`); } catch { /* ignore */ }
+        eld.reset();
+      }, 5000).unref();
+    }
+    if (process.env.NETSCOPE_DEBUG_PROFILE === '1') {
+      const sp = new InspectorSession();
+      sp.connect();
+      sp.post('Profiler.enable');
+      sp.post('Profiler.start');
+      setTimeout(() => {
+        sp.post('Profiler.stop', (_err: unknown, result: any) => {
+          try { fs.writeFileSync(path.join(app.getPath('userData'), 'main-cpu-profile.json'), JSON.stringify(result.profile)); } catch { /* ignore */ }
+          try { sp.disconnect(); } catch { /* ignore */ }
+        });
+      }, 90000);
+    }
     process.on('uncaughtException', (err) => {
       logCrashGuard(`uncaughtException: ${err?.stack || err}`);
+      setTimeout(() => app.exit(1), 200);
     });
     process.on('unhandledRejection', (reason) => {
       logCrashGuard(`unhandledRejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`);
     });
     app.on('render-process-gone', (_event, _wc, details) => {
       logCrashGuard(`render-process-gone: ${details.reason} exitCode=${details.exitCode}`);
+      if (!isQuitting && _wc && !_wc.isDestroyed()) {
+        setTimeout(() => {
+          try { _wc.reload(); } catch { /* ignore */ }
+        }, 500);
+      }
     });
     app.on('child-process-gone', (_event, details) => {
       logCrashGuard(`child-process-gone: ${details.type} ${details.reason} exitCode=${details.exitCode}`);
+      if (!isQuitting && details.type === 'GPU' && mainWindow && !mainWindow.isDestroyed()) {
+        setTimeout(() => {
+          try { mainWindow?.webContents.reload(); } catch { /* ignore */ }
+        }, 500);
+      }
     });
   });
 

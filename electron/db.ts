@@ -897,9 +897,50 @@ export class AppDatabase {
       .filter((r) => r.appId && Number.isFinite(r.minute) && r.minute >= from && r.minute <= through);
     if (!Number.isFinite(from) || !Number.isFinite(through) || through < from) return 0;
     const now = Date.now();
+    // 高频整窗 DELETE+重插 20k 行会让主进程每秒 CPU 出现 ~0.5s 的尖峰。
+    // 先和现有行比较：没有变化就直接返回；有变化只写差异行，并只删除 SRUM 快照中消失的行。
+    const existingRows = this.db
+      .prepare(
+        `SELECT app_id AS appId, minute, cpu_mj AS cpuMj, display_mj AS displayMj, disk_mj AS diskMj,
+                net_mj AS netMj, other_mj AS otherMj, total_mj AS totalMj, active_ms AS activeMs
+         FROM power WHERE minute >= ? AND minute <= ?`,
+      )
+      .all(from, through) as unknown as {
+        appId: string;
+        minute: number;
+        cpuMj: number;
+        displayMj: number;
+        diskMj: number;
+        netMj: number;
+        otherMj: number;
+        totalMj: number;
+        activeMs: number;
+      }[];
+    const existing = new Map<string, (typeof existingRows)[number]>();
+    for (const r of existingRows) existing.set(`${r.appId}\u0000${r.minute}`, r);
+    const incoming = new Set<string>();
+    const changed: typeof clean = [];
+    for (const r of clean) {
+      const key = `${r.appId}\u0000${r.minute}`;
+      incoming.add(key);
+      const e = existing.get(key);
+      if (
+        !e ||
+        e.cpuMj !== r.cpuMj ||
+        e.displayMj !== r.displayMj ||
+        e.diskMj !== r.diskMj ||
+        e.netMj !== r.netMj ||
+        e.otherMj !== r.otherMj ||
+        e.totalMj !== r.totalMj ||
+        e.activeMs !== r.activeMs
+      ) {
+        changed.push(r);
+      }
+    }
+    const removed = existingRows.filter((e) => !incoming.has(`${e.appId}\u0000${e.minute}`));
+    if (changed.length === 0 && removed.length === 0) return clean.length;
     this.inTransaction(() => {
-      this.db.prepare('DELETE FROM power WHERE minute >= ? AND minute <= ?').run(from, through);
-      for (const r of clean) {
+      for (const r of changed) {
         const id = r.appId;
         if (!this.stmtGetApp.get(id)) {
           const meta = resolveAppMeta(id);
@@ -907,6 +948,8 @@ export class AppDatabase {
         }
         this.stmtUpsertPower.run(id, r.minute, r.cpuMj, r.displayMj, r.diskMj, r.netMj, r.otherMj, r.totalMj, r.activeMs);
       }
+      const deletePower = this.db.prepare('DELETE FROM power WHERE app_id = ? AND minute = ?');
+      for (const e of removed) deletePower.run(e.appId, e.minute);
     });
     return clean.length;
   }

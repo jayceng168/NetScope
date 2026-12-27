@@ -80,6 +80,8 @@ public sealed class ApiServer : IDisposable
 
     private void Handle(HttpListenerContext ctx)
     {
+        var perfStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        var perfPath = "/other";
         var req = ctx.Request;
         var res = ctx.Response;
         try
@@ -90,6 +92,7 @@ public sealed class ApiServer : IDisposable
                 return;
             }
             var path = req.Url?.AbsolutePath ?? "/";
+            perfPath = path;
             var q = req.QueryString;
             switch (path)
             {
@@ -97,7 +100,12 @@ public sealed class ApiServer : IDisposable
                     Write(res, 200, BuildStatus());
                     break;
                 case "/live":
-                    LiveActivity.LastLiveAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    // Only an active UI poll counts as activity. NetScope's background
+                    // poller still fetches /live with active=0 to keep cached numbers warm;
+                    // counting that as activity would defeat HardwareMonitor/CpuSampler's
+                    // idle throttling and keep them sampling at full rate forever.
+                    if (q["active"] != "0")
+                        LiveActivity.LastLiveAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     Write(res, 200, BuildLive());
                     break;
                 case "/buckets":
@@ -215,6 +223,10 @@ public sealed class ApiServer : IDisposable
         {
             try { Write(res, 500, new { error = ex.Message }); } catch { }
         }
+        finally
+        {
+            PerfDiag.Add("api " + perfPath, perfStart);
+        }
     }
 
     private object BuildStatus()
@@ -246,10 +258,14 @@ public sealed class ApiServer : IDisposable
 
     private object BuildLive()
     {
+        var __p = System.Diagnostics.Stopwatch.GetTimestamp();
         var rates = _etw.GetLiveRatesByApp();
+        PerfDiag.Add("live:rates", __p); __p = System.Diagnostics.Stopwatch.GetTimestamp();
         Dictionary<string, (double up, double down)> proxyRates;
         try { proxyRates = _etw.GetLiveProxyRatesByApp(); } catch { proxyRates = new Dictionary<string, (double, double)>(); }
+        PerfDiag.Add("live:proxyrates", __p); __p = System.Diagnostics.Stopwatch.GetTimestamp();
         var (cpuPerApp, totalCpu, cores) = _cpu.Snapshot();
+        PerfDiag.Add("live:cpuSnapshot", __p); __p = System.Diagnostics.Stopwatch.GetTimestamp();
         var map = new Dictionary<string, (double up, double down, double pUp, double pDown, double cpu)>(StringComparer.Ordinal);
         foreach (var (app, up, down) in rates)
         {
@@ -286,12 +302,15 @@ public sealed class ApiServer : IDisposable
                 cpuPercent = Math.Round(kv.Value.cpu, 2),
             });
         }
+        PerfDiag.Add("live:map", __p); __p = System.Diagnostics.Stopwatch.GetTimestamp();
         var power = SystemInfo.GetPower();
         var proxy = SystemInfo.GetSystemProxy();
         var tun = SystemInfo.GetTun();
         var network = SystemInfo.GetNetwork();
+        PerfDiag.Add("live:sysinfo", __p); __p = System.Diagnostics.Stopwatch.GetTimestamp();
         object hardwareLive;
         try { hardwareLive = _hardware.GetLive(); } catch (Exception ex) { hardwareLive = new { error = ex.Message }; }
+        PerfDiag.Add("live:hardware", __p); __p = System.Diagnostics.Stopwatch.GetTimestamp();
         return new
         {
             ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
@@ -312,6 +331,7 @@ public sealed class ApiServer : IDisposable
 
     private static void Write(HttpListenerResponse res, int status, object payload)
     {
+        var __p = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             var json = JsonSerializer.Serialize(payload, JsonOpts);
@@ -322,6 +342,7 @@ public sealed class ApiServer : IDisposable
             res.ContentLength64 = bytes.Length;
             res.OutputStream.Write(bytes, 0, bytes.Length);
             res.OutputStream.Close();
+            PerfDiag.Add("write", __p);
         }
         catch { /* client disconnected */ }
     }

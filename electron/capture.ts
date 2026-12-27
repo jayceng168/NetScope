@@ -351,24 +351,32 @@ export class CaptureService {
     this.timers.push(setInterval(() => void this.healthTick(), 2000));
     this.timers.push(
       setInterval(() => {
-        if (this.active || Date.now() - this.lastLivePollAt >= 5000) {
+        if (this.active || Date.now() - this.lastLivePollAt >= 2000) {
           this.lastLivePollAt = Date.now();
           void this.pollLive();
         }
       }, 1000),
     );
-    this.timers.push(setInterval(() => void this.pollTraffic(), 2000));
-    this.timers.push(setInterval(() => void this.pollPower(), 15000));
+    this.timers.push(setInterval(() => {
+      if (this.active || Date.now() - this.lastTrafficAt >= 15000) void this.pollTraffic();
+    }, 2000));
+    this.timers.push(setInterval(() => {
+      if (this.active || Date.now() - this.lastPowerAt >= 60000) void this.pollPower();
+    }, 15000));
     this.timers.push(
       setInterval(() => {
-        if (this.active || Date.now() - this.lastHardwarePollAt >= 15000) {
+        if (this.active || Date.now() - this.lastHardwarePollAt >= 60000) {
           this.lastHardwarePollAt = Date.now();
           void this.pollHardware();
         }
       }, 3000),
     );
-    this.timers.push(setInterval(() => void this.pollSystemTraffic(), 60000));
-    this.timers.push(setInterval(() => void this.pollRisk(), 3000));
+    this.timers.push(setInterval(() => {
+      if (this.active || Date.now() - this.lastSystemTrafficAt >= 300000) void this.pollSystemTraffic();
+    }, 60000));
+    this.timers.push(setInterval(() => {
+      if (this.active || Date.now() - this.lastRiskAt >= 15000) void this.pollRisk();
+    }, 3000));
     void this.launch();
   }
 
@@ -539,7 +547,12 @@ export class CaptureService {
     if (!this.ready || this.liveBusy) return;
     this.liveBusy = true;
     try {
-      const raw = await httpGetJson<RawLive>(this.port, '/live', this.token, 1500);
+      const raw = await httpGetJson<RawLive>(
+        this.port,
+        `/live?active=${this.active ? 1 : 0}`,
+        this.token,
+        1500,
+      );
       this.live = raw;
       this.lastLiveAt = Date.now();
       this.liveFailures = 0;
@@ -870,6 +883,40 @@ export class CaptureService {
       hardware: hw,
       network: normalizeNetwork(raw.network),
       proxyDetection: raw.proxyDetection ?? null,
+    };
+  }
+
+  /**
+   * 轻量高频指标：只读已缓存对象上的少数字段，不遍历/映射 apps（getLiveEnriched 每次会为所有应用新建数组对象）。
+   * 供每秒级托盘、悬浮窗推送和设置页预览使用，避免长跑时周期性 GC 尖峰。
+   */
+  getOverlayMetrics(): {
+    cpu: number | null;
+    memPercent: number | null;
+    memUsedGb: number | null;
+    memTotalGb: number | null;
+    gpu: number | null;
+    powerWatts: number | null;
+    upRate: number;
+    downRate: number;
+    systemProxyEnabled: boolean;
+    systemProxyServer: string;
+  } | null {
+    const raw = this.live;
+    if (!raw) return null;
+    const sensors = (raw.hardware?.sensors ?? {}) as Record<string, unknown>;
+    const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    return {
+      cpu: num(raw.cpu?.totalPercent),
+      memPercent: num(sensors.memoryUsagePercent),
+      memUsedGb: num(sensors.memoryUsedGb),
+      memTotalGb: num(sensors.memoryTotalGb),
+      gpu: num(sensors.gpuUtilPercent),
+      powerWatts: num(raw.hardware?.totalWatts),
+      upRate: raw.totalUpRate ?? 0,
+      downRate: raw.totalDownRate ?? 0,
+      systemProxyEnabled: Boolean(raw.systemProxy?.enabled),
+      systemProxyServer: raw.systemProxy?.server ?? '',
     };
   }
 

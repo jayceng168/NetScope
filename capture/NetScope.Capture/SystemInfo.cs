@@ -73,21 +73,30 @@ public static class SystemInfo
     {
         try
         {
-            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            foreach (var a in GetNetwork().Adapters)
             {
-                if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                var text = (ni.Name + " " + ni.Description).ToLowerInvariant();
+                if (a.Status != "Up") continue;
+                var text = (a.Name + " " + a.Description).ToLowerInvariant();
                 if (TunKeywords.Any(k => text.Contains(k)))
-                    return new TunInfo(true, ni.Name, ni.Description);
+                    return new TunInfo(true, a.Name, a.Description);
             }
         }
         catch { }
         return new TunInfo(false, "", "");
     }
 
+    private const int NetworkCacheTtlMs = 300000;
+    private static readonly object NetworkCacheGate = new();
+    private static NetworkInfo? NetworkCache;
+    private static long NetworkCacheAtMs;
+
     public static NetworkInfo GetNetwork()
     {
+        var now = Environment.TickCount64;
+        lock (NetworkCacheGate)
+        {
+            if (NetworkCache != null && now - NetworkCacheAtMs < NetworkCacheTtlMs) return NetworkCache;
+        }
         var list = new List<AdapterInfo>();
         try
         {
@@ -119,11 +128,17 @@ public static class SystemInfo
             ?? list.FirstOrDefault(a => a.Status == "Up" && Physical(a) && a.Ipv4.Length > 0)
             ?? list.FirstOrDefault(a => a.Status == "Up" && a.Ipv4.Length > 0)
             ?? list.FirstOrDefault();
-        return new NetworkInfo(
+        var result = new NetworkInfo(
             primary?.Name ?? "",
             primary?.Ipv4.FirstOrDefault() ?? "",
             primary?.Gateways.FirstOrDefault() ?? "",
             primary != null && primary.Gateways.Length > 0,
             list.ToArray());
+        lock (NetworkCacheGate)
+        {
+            NetworkCache = result;
+            NetworkCacheAtMs = Environment.TickCount64;
+        }
+        return result;
     }
 }

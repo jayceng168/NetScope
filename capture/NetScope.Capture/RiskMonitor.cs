@@ -228,15 +228,26 @@ public sealed class RiskMonitor : IDisposable
 
     private static Dictionary<string, string> SnapshotServices()
     {
+        // Reading the Services registry hive is ~100x cheaper than a Win32_Service WMI
+        // query (hundreds of milliseconds every 2.5s made this the biggest idle cost).
         var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            using var searcher = new ManagementObjectSearcher("SELECT Name, DisplayName, PathName FROM Win32_Service");
-            foreach (ManagementObject mo in searcher.Get())
+            using var root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services");
+            if (root != null)
             {
-                var name = Convert.ToString(mo["Name"]) ?? "";
-                if (name.Length == 0) continue;
-                d[name] = Convert.ToString(mo["DisplayName"]) + "|" + (Convert.ToString(mo["PathName"]) ?? "");
+                foreach (var name in root.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using var k = root.OpenSubKey(name);
+                        if (k == null) continue;
+                        var display = Convert.ToString(k.GetValue("DisplayName")) ?? "";
+                        var image = Convert.ToString(k.GetValue("ImagePath")) ?? "";
+                        d[name] = display + "|" + image;
+                    }
+                    catch { }
+                }
             }
         }
         catch { }

@@ -107,6 +107,7 @@ internal static class Program
             Log("risk monitor started: " + (risk.Active ? "ok" : "failed: " + risk.Error));
             api.Start();
             Log("api listening on 127.0.0.1:" + port);
+            var perfTimer = new Timer(_ => { try { Log(PerfDiag.Snapshot(15000)); } catch { } }, null, 15000, 15000);
         }
         catch (Exception ex)
         {

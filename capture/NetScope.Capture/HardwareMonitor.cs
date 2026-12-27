@@ -19,8 +19,9 @@ public sealed record HardwareBucketRow(long Minute, string Component, double Wat
 /// </summary>
 public sealed class HardwareMonitor : IDisposable
 {
-    // 有实时页面时按 1s 刷新（与任务管理器刷新节奏一致）；静默空闲时用 8s。
+    // 有实时页面时按 1s 刷新（与任务管理器刷新节奏一致）；静默空闲时按 30s 省电采样。
     private const double SampleIntervalMs = 1000;
+    private const int IdleSampleIntervalMs = 30000;
     private const double LhmMinValidWatts = 0.5;
     private const double OtherWatts = 15.0;
     private const double StorageWattsPerDisk = 2.0;
@@ -114,7 +115,7 @@ public sealed class HardwareMonitor : IDisposable
             try
             {
                 var idle = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - LiveActivity.LastLiveAtMs > 20000;
-                var wait = idle ? 8000 : (int)SampleIntervalMs;
+                var wait = idle ? IdleSampleIntervalMs : (int)SampleIntervalMs;
                 if (_stop.Wait(wait)) break;
             }
             catch
@@ -191,7 +192,7 @@ public sealed class HardwareMonitor : IDisposable
             }
             try
             {
-                if (_stop.Wait(5000)) break;
+                if (_stop.Wait(30000)) break;
             }
             catch
             {

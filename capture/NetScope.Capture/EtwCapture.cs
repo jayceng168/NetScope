@@ -873,7 +873,55 @@ public sealed class CpuSampler : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetSystemTimes(out FileTime idleTime, out FileTime kernelTime, out FileTime userTime);
 
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySystemInformation(int systemInformationClass, IntPtr systemInformation, int systemInformationLength, out int returnLength);
+
     private static ulong FileTimeValue(FileTime ft) => ((ulong)ft.High << 32) | ft.Low;
+
+    private IntPtr _processInfoBuffer = IntPtr.Zero;
+    private int _processInfoCapacity;
+
+    /// <summary>
+    /// One NtQuerySystemInformation call returns every process's kernel/user time.
+    /// Process.TotalProcessorTime/StartTime per PID costs ~1.7 s per sweep on a
+    /// 400-process machine (each property is an expensive kernel query); the native
+    /// snapshot is a few milliseconds and is the difference between 25% and ~1% CPU.
+    /// </summary>
+    private Dictionary<int, (double totalMs, long create)> ReadNativeProcessTimes()
+    {
+        var result = new Dictionary<int, (double, long)>();
+        int size = _processInfoCapacity > 0 ? _processInfoCapacity : 1 << 20;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (_processInfoBuffer == IntPtr.Zero) _processInfoBuffer = Marshal.AllocHGlobal(size);
+            int status = NtQuerySystemInformation(5, _processInfoBuffer, size, out int required);
+            if (status == unchecked((int)0xC0000004) && required > size)
+            {
+                Marshal.FreeHGlobal(_processInfoBuffer);
+                _processInfoBuffer = IntPtr.Zero;
+                size = required + 65536;
+                _processInfoCapacity = size;
+                continue;
+            }
+            if (status != 0) return result;
+            _processInfoCapacity = size;
+            IntPtr ptr = _processInfoBuffer;
+            while (true)
+            {
+                int next = Marshal.ReadInt32(ptr, 0);
+                long create = Marshal.ReadInt64(ptr, 32);
+                long user = Marshal.ReadInt64(ptr, 40);
+                long kernel = Marshal.ReadInt64(ptr, 48);
+                long pid = Marshal.ReadIntPtr(ptr, 80).ToInt64();
+                if (pid >= 0 && pid <= int.MaxValue)
+                    result[(int)pid] = ((user + kernel) / 10000.0, create);
+                if (next == 0) break;
+                ptr = IntPtr.Add(ptr, next);
+            }
+            return result;
+        }
+        return result;
+    }
 
     private readonly ProcessCache _processes;
     private readonly object _lock = new();
@@ -906,9 +954,9 @@ public sealed class CpuSampler : IDisposable
         try
         {
             var nowMs = _sw.Elapsed.TotalMilliseconds;
-            // No /live request for 20s: fall back to roughly one sample per 5s instead of 1s.
+            // No active /live poll for 20s: fall back to one sample per 30s instead of 1s.
             if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - LiveActivity.LastLiveAtMs > 20000
-                && nowMs - _lastSampleMs < 5000)
+                && nowMs - _lastSampleMs < 30000)
                 return;
             var elapsed = Math.Max(1, nowMs - _lastSampleMs);
             _lastSampleMs = nowMs;
@@ -938,18 +986,15 @@ public sealed class CpuSampler : IDisposable
             var perApp = new Dictionary<string, double>();
             double total = 0;
             var seen = new HashSet<int>();
-            Process[] procs;
-            try { procs = Process.GetProcesses(); } catch { return; }
-            foreach (var p in procs)
+            var nativeTimes = ReadNativeProcessTimes();
+            if (nativeTimes.Count > 0)
             {
-                try
+                foreach (var kv in nativeTimes)
                 {
-                    int pid = p.Id;
+                    int pid = kv.Key;
                     seen.Add(pid);
-                    double cur;
-                    try { cur = p.TotalProcessorTime.TotalMilliseconds; } catch { continue; }
-                    long startTicks = 0;
-                    try { startTicks = p.StartTime.Ticks; } catch { }
+                    double cur = kv.Value.totalMs;
+                    long startTicks = kv.Value.create;
                     if (_lastMs.TryGetValue(pid, out var prev) && (!_lastStart.TryGetValue(pid, out var ps) || ps == startTicks || startTicks == 0))
                     {
                         var delta = cur - prev;
@@ -965,8 +1010,39 @@ public sealed class CpuSampler : IDisposable
                     _lastMs[pid] = cur;
                     if (startTicks != 0) _lastStart[pid] = startTicks; else _lastStart.Remove(pid);
                 }
-                catch { }
-                finally { p.Dispose(); }
+            }
+            else
+            {
+                Process[] procs;
+                try { procs = Process.GetProcesses(); } catch { return; }
+                foreach (var p in procs)
+                {
+                    try
+                    {
+                        int pid = p.Id;
+                        seen.Add(pid);
+                        double cur;
+                        try { cur = p.TotalProcessorTime.TotalMilliseconds; } catch { continue; }
+                        long startTicks = 0;
+                        try { startTicks = p.StartTime.Ticks; } catch { }
+                        if (_lastMs.TryGetValue(pid, out var prev) && (!_lastStart.TryGetValue(pid, out var ps) || ps == startTicks || startTicks == 0))
+                        {
+                            var delta = cur - prev;
+                            if (delta > 0)
+                            {
+                                var pct = delta / (elapsed * Cores) * 100.0;
+                                total += pct;
+                                var app = _processes.Resolve(pid);
+                                perApp.TryGetValue(app.Id, out var acc);
+                                perApp[app.Id] = acc + pct;
+                            }
+                        }
+                        _lastMs[pid] = cur;
+                        if (startTicks != 0) _lastStart[pid] = startTicks; else _lastStart.Remove(pid);
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
             }
             foreach (var pid in _lastMs.Keys.Where(k => !seen.Contains(k)).ToList())
             {
